@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Wall: grippers, thread and networks"
+            test: wall_assembly
+          - name: "Lamp: both arms change a bulb"
+            test: lamp_changing/test_lamp_changing.py -k arms
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Build the Docker images
+        run: ./run.sh build
+
+      - name: Code style
+        run: |
+          ./run.sh ruff check --config isaacimi/pyproject.toml lamp_changing wall_assembly
+          ./run.sh ruff format --check --config isaacimi/pyproject.toml lamp_changing wall_assembly
+
+      - name: Test
+        run: ./run.sh python3 -m pytest -v ${{ matrix.test }}

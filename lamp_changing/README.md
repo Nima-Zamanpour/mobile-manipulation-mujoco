@@ -209,10 +209,12 @@ its arms and drives on to the next lamp.
 Garden 308 is not a new one: there the arms got stuck on each other at first, and it was used to fix that. The others were not
 used before. So far these are only five gardens, not the 100 jobs of the goal.
 
-Two things are not good yet, both in garden 309:
+Three things are not good yet, the first two in garden 309:
 
 - Three times the swinging lamp hit the forearm of the left arm (84 to 123 N).
 - One new bulb was squeezed with 245 N instead of the usual 60 N. Real glass could break. The cause is not clear yet.
+- While exploring garden 2 again and again, the robot touched something in 2 of 7 runs. In the one with a detailed log, it
+  was stuck at the fence, and Nav2 then drove it backwards into the fence.
 
     park_node ("which lamp, where to stand") -> Nav2, docking -> service change_bulb -> arms in garden_node
               <- "done", or the reason why not -> park at another place, up to 4 for each lamp

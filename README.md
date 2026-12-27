@@ -1,5 +1,7 @@
 # Mobile manipulation in MuJoCo
 
+[![CI](https://github.com/Nima-Zamanpour/mobile-manipulation-mujoco/actions/workflows/ci.yml/badge.svg)](https://github.com/Nima-Zamanpour/mobile-manipulation-mujoco/actions/workflows/ci.yml)
+
 Two projects in which robots drive to their work and then use their arms. Both are only simulated, with the usual robots and
 grippers and with real contact forces.
 
@@ -40,6 +42,17 @@ cd mobile-manipulation-mujoco
 
 The loader for the arms and some ROS tools come from [isaacimi](https://github.com/Nima-Zamanpour/isaacimi), a submodule. My
 other project with mobile robots and arms is a [warehouse](https://github.com/Nima-Zamanpour/warehouse-automation-ros2).
+
+## Tests
+
+```bash
+./run.sh python3 -m pytest wall_assembly      # grippers, thread and both networks
+./run.sh python3 -m pytest lamp_changing/test_lamp_changing.py
+```
+
+The lamp tests take an old bulb out and screw a new one in, both in the wind. GitHub runs them and the wall tests after
+every change. A third lamp test lets the robot explore a garden. It is not reliable yet, because the robot sometimes backs
+into something, so it only runs by hand. Whole nights take too long for a test: [results](lamp_changing/README.md).
 
 ## Use of AI
 

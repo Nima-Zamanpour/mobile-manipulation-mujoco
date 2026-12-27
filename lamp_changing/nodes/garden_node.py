@@ -221,6 +221,16 @@ class GardenNode(Node):
             f.ranges = ranges.astype(np.float32).tolist()
             topic.publish(f)
 
+    def touch(self, g):
+        if int(g) not in self.touched:
+            self.touched.add(int(g))
+            what = self.m.geom(g).name or self.m.body(self.m.geom_bodyid[g]).name
+            (x, y, a), (v, turn), at = self.pose, self.v, self.d.geom_xpos[g]
+            self.get_logger().error(
+                f"touched {what} at x={at[0]:.2f}, y={at[1]:.2f}, {self.d.time:.1f} s. Robot at x={x:.2f}, y={y:.2f}, "
+                f"{np.degrees(a):.0f} degrees, {v:.2f} m/s, {turn:.2f} rad/s"
+            )
+
     def watch(self):
         """How close does the robot get to something, and does it touch anything?"""
         near = (
@@ -231,9 +241,11 @@ class GardenNode(Node):
                 far = mujoco.mj_geomDistance(self.m, self.d, h, g, 1.0, None)
                 self.closest = min(self.closest, far)
                 if far <= 0:
-                    self.touched.add(int(g))
+                    self.touch(g)
         for c in self.d.contact[: self.d.ncon]:
-            self.touched.update(int(g) for g in c.geom if g in self.others)
+            for g in c.geom:
+                if g in self.others:
+                    self.touch(g)
         lamps = ";".join(
             f"{x:.3f},{y:.3f},{z:.3f},{a:.3f}" for (x, y, z), a in zip(self.garden.hooks, self.garden.poles)
         )

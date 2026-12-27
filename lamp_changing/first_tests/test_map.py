@@ -108,25 +108,30 @@ def result(w):
     print(f"position on the map: {100 * off[:, 0].mean():.1f} cm off, up to {100 * off[:, 0].max():.0f} cm", end="")
     print(f" and {np.degrees(off[:, 1].max()):.1f} degrees")
     print(f"touched {touched} things, came as close as {100 * float(closest):.0f} cm")
+    return dict(finished=bool(w.done), found=len(right), wrong=len(sure) - len(right), touched=int(touched))
 
 
-if __name__ == "__main__":
-    seed, seconds, speed, picture = (sys.argv[1:] + ["1", "600", "2.0", "map.png"][len(sys.argv) - 1 :])[:4]
+def explore(seed, seconds, speed, picture):
     log = open(Path(picture).with_suffix(".log"), "w")
     command = ["ros2", "launch", str(HERE / "launch/map.launch.py"), f"seed:={seed}", f"speed:={speed}", "park:=false"]
     job = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
     rclpy.init()
-    watch, start = Watch(), time.time()
+    watch, start, found = Watch(), time.time(), None
     while time.time() - start < float(seconds) and not watch.done:
         rclpy.spin_once(watch, timeout_sec=0.1)
         if time.time() % 1 < 0.1 and "process has died" in Path(log.name).read_text():
             print("a program stopped, see", log.name)
             break
     if watch.report and watch.map and watch.off:
-        result(watch)
-        cv2.imwrite(picture, watch.picture())
+        found = result(watch)
+        cv2.imwrite(str(picture), watch.picture())
     os.killpg(job.pid, signal.SIGINT)
     try:
         job.wait(10)
     except subprocess.TimeoutExpired:
         os.killpg(job.pid, signal.SIGKILL)
+    return found
+
+
+if __name__ == "__main__":
+    explore(*(sys.argv[1:] + ["1", "600", "2.0", "map.png"][len(sys.argv) - 1 :])[:4])
