@@ -1,16 +1,16 @@
 """What the robot can do: plan a free way, catch the swinging lamp, screw a bulb in and out.
 
-The skills only use what a real robot would know: pictures (Eyes), joint angles, the width of the gripper and the force
-sensor. They check themselves and say what went wrong."""
-
-import copy
+The skills only use what a real robot would know: the lidar, pictures (Eyes), joint angles, the width of the gripper and the
+force sensor. They check themselves and say what went wrong."""
 
 import mujoco
 import numpy as np
 from bulb import DEPTH, GLASS_AT, PITCH
 from husky import PADS, STOWED
+from lamp_watch import LampWatch, find_pole
 from robot import FORCE_SPEED, SOFTNESS, SPRING, STEP, TURN_SPEED, frame, smooth
-from scene import CABLE, NECK, SOCKET
+from scene import NECK, build
+from world import kinds
 
 CLEAR = 0.005, 0.015  # m, free space around the arms: at both ends of a way, and between them
 # m, how far in front of the lamp the left arm waits and how far to the side it can follow it, the best ones first
@@ -21,29 +21,39 @@ STOP = "too much force", "lamp lost"
 TOO_MUCH = 60.0  # N, the arm stops at once
 DEEPER = 0.008  # m, so much deeper than the middle of the pads the neck should be when the fingers close
 HELD = 0.12, 0.312  # how closed the fingers are around the neck. More closed: only the tips hold it, and it slips out
+QUIET = 25  # checks of 20 ms each. So long the way must be free before the arm goes on
+BLIND = 0.25  # s without seeing the lamp
 TOUCH = 35.0  # N, more than the gripper weighs: something is in the way
 
 
 class Planner:
-    """Finds joint angles and ways on which nothing touches. It has its own model of the surroundings, in which the lamp
-    is where the robot has seen it. `lamp` is the direction in which it hangs."""
+    """Finds joint angles and ways on which nothing touches. It has its own model of the surroundings: only the robot, and
+    the lamp and its pole where the robot has seen them. `lamp` is the direction in which it hangs."""
 
-    def __init__(self, world):
-        self.w, self.m = world, copy.copy(world.m)
+    def __init__(self, world, hook, pole, beam):
+        way = pole - hook[:2]
+        far, up = np.hypot(*way), max(0.02, beam - hook[2])
+        self.w = world
+        self.m, _ = build(
+            world.robot_at, 0.0, hook, bulb=True, pole=np.arctan2(*way[::-1]), garden=False, far=far, up=up
+        )
+        what = kinds(self.m)
+        self.pair, self.wanted, self.is_bulb = what["pair"], what["wanted"], what["is_bulb"]
         self.margin, self.ends = self.m.geom_margin.copy(), []
         self.d = mujoco.MjData(self.m)
         self.random, self.bulb_at = np.random.default_rng(0), []  # "hand" and "lamp" are possible
         self.at_rack = False  # may the gripper touch the rack and the box?
-        self.lamp, self.hook, self.swings = np.array([0, 0, -1.0]), world.hang, []
-        self.bulb = world.m.joint("bulb").qposadr[0]
+        self.lamp, self.hook, self.swings = np.array([0, 0, -1.0]), hook, []
+        self.bulb = self.m.joint("bulb").qposadr[0]
         parts = [f"{f}_{k}_joint" for f in ("right", "left") for k in ("driver", "spring_link", "follower")]
-        self.fingers = [world.m.joint("right_gripper_" + p).qposadr[0] for p in parts]
-        d, tool = self.d, world.m.body("right_tool0").id
+        self.fingers = [self.m.joint("right_gripper_" + p).qposadr[0] for p in parts]
+        d, tool = self.d, self.m.body("right_tool0").id
         mujoco.mj_kinematics(self.m, d)  # how far the palm is from a bulb that the fingers hold in the middle
-        d.qpos[world.m.joint("bulb").qposadr[0] :][:7] = 0
-        d.geom_xpos[world.m.geom("bulb_glass").id] = d.xpos[tool] + d.xmat[tool].reshape(3, 3) @ [0, 0, PADS]
-        palm = [g for g in range(self.m.ngeom) if world.pair[g] == "right_gripper_base" and self.m.geom_contype[g]]
-        self.gap = min(mujoco.mj_geomDistance(self.m, d, world.m.geom("bulb_glass").id, g, 0.1, None) for g in palm)
+        d.qpos[self.bulb :][:7] = 0
+        glass = self.m.geom("bulb_glass").id
+        d.geom_xpos[glass] = d.xpos[tool] + d.xmat[tool].reshape(3, 3) @ [0, 0, PADS]
+        palm = [g for g in range(self.m.ngeom) if self.pair[g] == "right_gripper_base" and self.m.geom_contype[g]]
+        self.gap = min(mujoco.mj_geomDistance(self.m, d, glass, g, 0.1, None) for g in palm)
 
     def free(self, side, angles, near_lamp=False):
         """does nothing touch the arm? With near_lamp, the gripper may touch the lamp.
@@ -57,7 +67,7 @@ class Planner:
         at_end &= not (near_lamp and side == "left_")  # a swinging lamp needs more space beside the forearm
         self.m.geom_margin[:] = self.margin + CLEAR[0 if at_end else 1] / 2  # both geoms have a margin
         if bulb == "hand" and not near_lamp:  # a light touch is enough to turn the bulb in the fingers
-            self.m.geom_margin[w.is_bulb] += 0.015
+            self.m.geom_margin[self.is_bulb] += 0.015
         d.qpos[:] = w.d.qpos
         swing = np.array([1 - self.lamp[2], self.lamp[1], -self.lamp[0], 0])  # turns "down" into this direction
         d.qpos[self.m.joint("swing").qposadr[0] :][:4] = swing / np.linalg.norm(swing)
@@ -75,11 +85,11 @@ class Planner:
         mujoco.mj_comPos(self.m, d)
         mujoco.mj_collision(self.m, d)
         for c in d.contact[: d.ncon]:
-            a, b = w.pair[c.geom1], w.pair[c.geom2]
+            a, b = self.pair[c.geom1], self.pair[c.geom2]
             if bulb == "lamp":  # there it counts as a part of the lamp
                 a, b = ("lamp" if x in ("bulb", "socket") else x for x in (a, b))
             elif bulb and "bulb" in (a, b):  # it counts as a part of the right arm, but may touch the fingers
-                if "socket" in (a, b) or w.wanted[c.geom1] and w.wanted[c.geom2]:
+                if "socket" in (a, b) or self.wanted[c.geom1] and self.wanted[c.geom2]:
                     continue  # it belongs there
                 a, b = ("right_gripper_bulb" if x == "bulb" else x for x in (a, b))
             mine = a.startswith(side), b.startswith(side)
@@ -101,7 +111,7 @@ class Planner:
         mujoco.mj_comPos(self.m, d)
         mujoco.mj_collision(self.m, d)
         for c in d.contact[: d.ncon]:
-            names = w.pair[c.geom1], w.pair[c.geom2]
+            names = self.pair[c.geom1], self.pair[c.geom2]
             mine = [n.startswith(side) for n in names]
             if (
                 any(mine)
@@ -215,45 +225,12 @@ class Planner:
         return best[1] if best else None
 
 
-class Pendulum:
-    """Predicts where the neck of the lamp will be. A Kalman filter for a pendulum that the wind pushes."""
-
-    def __init__(self, hook):
-        self.speed = np.sqrt(9.81 / (NECK + 0.03))
-        rest = np.array(hook) - [0, 0, NECK]
-        self.x = np.stack([rest, np.zeros(3), rest])  # place, velocity, middle; one column for x, y and z
-        self.p = np.diag([0.1, 0.3, 0.05]) ** 2
-        self.t = None
-
-    def _step(self, dt):
-        w, c, s = self.speed, np.cos(self.speed * dt), np.sin(self.speed * dt)
-        return np.array([[c, s / w, 1 - c], [-w * s, c, w * s], [0, 0, 1]])
-
-    def see(self, t, place):
-        if self.t is not None and t <= self.t:
-            return
-        if self.t is not None:
-            a, dt = self._step(t - self.t), t - self.t
-            self.x = a @ self.x
-            self.p = a @ self.p @ a.T + np.diag([0, 0.5 * dt, 0.05 * dt]) ** 2 / max(dt, 1e-3)
-        self.t = t
-        k = self.p[:, 0] / (self.p[0, 0] + 0.004**2)
-        self.x += np.outer(k, place - self.x[0])
-        self.p -= np.outer(k, self.p[0])
-
-    def at(self, t):
-        x = self._step(t - self.t) @ self.x
-        return x[0], x[1]
-
-
 class Job:
     def __init__(self, world):
-        self.w, self.plan = world, Planner(world)
-        self.hook = world.hang + world.random.normal(0, 0.006, 3)  # seen by the lidar from close up
-        self.lamp = Pendulum(self.hook)
-        self.plan.hook = self.hook
-        self.notes, self.seen, self.bad = [], [], []
-        self.clock, self.caught, self.reached_by = 0, False, []
+        self.w, self.plan = world, None  # it can only plan once it knows the lamp
+        self.lamp = LampWatch(world.known.place, world.known.hook) if world.known else None
+        self.notes, self.bad = [], []
+        self.caught, self.reached_by = False, []
         self.tell = lambda text: None  # gets every note at once
 
     def note(self, text):
@@ -262,19 +239,40 @@ class Job:
 
     # The left arm
 
+    def learn_lamp(self):
+        """watches the lamp until the robot knows its outline and where it hangs. Returns None or what went wrong"""
+        if self.lamp is None:
+            return "no lamp on the map here"
+        for _ in range(3):
+            yield from self.watch(4)
+            if self.lamp.learn():
+                break
+            self.note("cannot see the lamp well, watching it longer")
+        else:
+            return "cannot see the lamp"
+        known, points = self.w.known, np.concatenate([p for _, p in self.lamp.turns[-20:]])
+        eye = self.w.d.site("lidar").xpos[:2]
+        pole = find_pole(points[:, :2] - eye, points[:, 2], known.pole - eye)
+        if pole is None:
+            self.note("does not see the pole, using the one on the map")
+        self.plan = Planner(self.w, self.lamp.hook, known.pole if pole is None else pole + eye, known.beam)
+        yield from self.watch(2)  # so long it takes to compute that
+        return None
+
     def watch(self, seconds):
+        """follows the lamp with the lidar"""
+        self.w.lidar.on = True
         for _ in range(round(seconds / STEP)):
-            t, place = self._new_picture()
-            self.lamp.see(t, place)
-            self.seen.append(place)
+            self._look()
             yield
 
-    def _new_picture(self):
-        """a new one comes only 30 times per second"""
-        if self.w.d.time >= self.clock:
-            self.clock = self.w.d.time + 1 / 30
-            self.picture = self.w.eyes.neck()
-        return self.picture
+    def _look(self):
+        for t, points in self.w.lidar.new():
+            self.lamp.see(t, points)
+
+    def _rest(self):
+        """the middle of the last seconds"""
+        return self.lamp.places(4).mean(0)
 
     def see_lamp(self, neck):
         """tells the planner where the lamp is"""
@@ -287,14 +285,16 @@ class Job:
         for _ in range(4):
             way = self._way_to_lamp(arm)
             if way:
-                break
-            self.note("no free way to the lamp, watching it longer")
+                self.reached_by = [arm.angles.copy(), *way]
+                if (yield from self._go_to_lamp(arm, way)):
+                    break
+                self.note("the lamp swings into the way, trying another one")
+                self.bad.append(way[-1])
+            else:
+                self.note("no free way to the lamp, watching it longer")
             yield from self.watch(3)
         else:
             return "no way to the lamp"
-        self.reached_by = [arm.angles.copy(), *way]
-        for q in way:
-            yield from _both(arm.move_joints(q), self.watch(30))
         self.held_from = arm.angles.copy()
         self.home, turn, _ = arm.pose()
         self.tilted = turn
@@ -306,10 +306,11 @@ class Job:
             why = f"fingers at {arm.width:.2f}" if closed else f"{1000 * self.beside:.0f} mm beside"
             if closed and HELD[0] < arm.width < HELD[1]:
                 self.note(f"lamp caught, fingers at {arm.width:.2f}")
-                yield from arm.move_straight(self.hook - [0, 0, NECK - 0.002], _level(turn), 0.08)
+                yield from arm.move_straight(self.lamp.hook - [0, 0, self.lamp.below - 0.002], _level(turn), 0.08)
                 yield from arm.wait(0.3)
                 if self.holds_lamp():
-                    self.see_lamp(self.hook - [0, 0, NECK])
+                    self.w.lidar.on = False
+                    self.see_lamp(self.lamp.hook - [0, 0, self.lamp.below])
                     return None
                 why = "it slipped away"
             elif closed and arm.width < 0.6:
@@ -318,17 +319,53 @@ class Job:
             yield from arm.grip(False, 0.3)
         return "lamp not caught"
 
+    def _go_to_lamp(self, arm, way):
+        """A gust can push the lamp farther than it swung before. So the arm looks ahead all the time and goes back on its
+        way until the lamp is gone. Returns False if that takes too long, then it is back at the start"""
+        starts = [arm.angles.copy(), *way]
+        path = np.concatenate([arm.path(a, b) for a, b in zip(starts, way)])
+        i, k, pace, clear, start = 0.0, 0, 1.0, QUIET, self.w.d.time
+        while i < len(path) - 1:
+            self._look()
+            late = self.w.d.time - start > 20
+            if late and i == 0:
+                return False
+            if k % 5 == 0:  # every 20 ms
+                clear += 1
+                if np.linalg.norm(arm.felt[:3]) > TOUCH or not self._stays_free(path, i, pace):
+                    clear = 0
+            wanted = 1 if clear >= QUIET and not late else -1
+            pace += np.clip(wanted - pace, -8 * STEP, 8 * STEP)
+            i, k = np.clip(i + pace, 0, len(path) - 1), k + 1
+            pace = pace if i > 0 else max(0, pace)
+            arm.aim(path[int(i)])
+            arm.feel()
+            yield
+        return True
+
+    def _stays_free(self, path, i, pace):
+        """is the arm away from the lamp now and in the next moments?"""
+        now = self.w.d.time
+        if now - self.lamp.times[-1] > BLIND:
+            return True  # the arm hides the lamp for a moment
+        for ahead in (0, 0.15, 0.3):
+            self.see_lamp(self.lamp.at(now + ahead)[0])
+            if not self.plan.free("left_", path[int(np.clip(i + pace * ahead / STEP, 0, len(path) - 1))]):
+                return False
+        return True
+
     def holds_lamp(self):
         return HELD[0] < self.w.left.width < HELD[1] + 0.03
 
     def _way_to_lamp(self, arm):
         """to a place in front of the lamp from where the arm can follow it"""
-        rest, turns = np.mean(self.seen[-1000:], 0), []
-        up = (self.hook - rest) / np.linalg.norm(self.hook - rest)  # the wind tilts the lamp, and the gripper with it
+        rest, turns = self._rest(), []
+        up = self.lamp.hook - rest  # the wind tilts the lamp, and the gripper with it
+        up /= np.linalg.norm(up)
         for a in np.radians([-75, -55, -35, -15, 5]):
             z = np.array([np.cos(a), np.sin(a), 0])
             z = (z - up * (z @ up)) / np.linalg.norm(z - up * (z @ up))
-            turns += [frame(z, s * np.cross(up, z)) for s in (1, -1)]
+            turns.append(frame(z, np.cross(up, z)))
 
         def can_follow(q, wide):
             """the arm must also be free where the lamp may swing to"""
@@ -346,18 +383,21 @@ class Job:
                         return False
                     if not self.plan.free("left_", end, near_lamp=x != 0 or y != 0):
                         return False
-                hold = arm.solve(self.hook - [0, 0, NECK - 0.002], _level(turn), end)
+                hold = arm.solve(self.lamp.hook - [0, 0, self.lamp.below - 0.002], _level(turn), end)
                 if hold is None or abs(hold - q).max() > 1.5:
                     return False
-                self.see_lamp(self.hook - [0, 0, NECK])
+                self.see_lamp(self.lamp.hook - [0, 0, self.lamp.below])
                 return self.plan.free("left_", hold, near_lamp=True)
             finally:
                 self.see_lamp(rest)
 
         self.see_lamp(rest)
-        for part in (1.0, 0.7):  # a gust may be over soon, so a little less room is still acceptable
+        upside_down = [turn * [-1, -1, 1] for turn in turns]
+        # Best with the camera above the neck, where it sees the shade behind it. A gust may be over soon, so a little less
+        # room is still acceptable
+        for sides, part in ((turns, 1.0), (upside_down, 1.0), (turns, 0.7), (upside_down, 0.7)):
             for self.away, self.wide in WAIT_AND_REACH:
-                poses = [(rest - self.away * turn[:, 2], turn) for turn in turns]
+                poses = [(rest - self.away * turn[:, 2], turn) for turn in sides]
                 self.plan.swings = self._swings(part)
                 way = self.plan.reach("left_", poses, lambda q: can_follow(q, self.wide), tries=12, search=150)
                 self.plan.swings = []
@@ -372,13 +412,13 @@ class Job:
             f = arm.feel()[0]
             push = f / 250 if np.linalg.norm(f) > 20 else 0
             arm.drift(np.clip(push - 0.12 * turn[:, 2], -0.4, 0.4), 8 * arm.error(arm.pose()[0], turn)[1])
-            self.lamp.see(*self._new_picture())
+            self._look()
             yield
         self.caught = np.linalg.norm(arm.felt[:3]) > TOO_MUCH
 
     def _swings(self, part=1.0):
         """the middle of the last seconds and the ends of the swing in four directions"""
-        seen = np.array(self.seen[-1000:])
+        seen = self.lamp.places(4)
         rest = seen.mean(0)
         far = part * (np.linalg.norm(seen[:, :2] - rest[:2], axis=1).max() + 0.02)
         return [rest + [x * far, y * far, 0] for x, y in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))]
@@ -387,18 +427,21 @@ class Job:
         z, back, close, start = turn[:, 2], self.away, None, self.w.d.time
         grip, hits, before, k = None, 0, arm.angles.copy(), 0
         while self.w.d.time - start < patience:
-            self.lamp.see(*self._new_picture())
-            place, velocity = self.lamp.at(self.w.d.time + 0.04)
+            self._look()
+            blind = self.w.d.time - self.lamp.times[-1] > BLIND
+            place, velocity, _ = self.lamp.at(self.w.d.time + 0.04)
             place = place + DEEPER * z
             away = place - self.home
             far = np.linalg.norm(away[:2])
-            if far > self.wide:  # too far: wait at the border
+            if blind and close is None:  # it does not see the lamp any more: go back until it does
+                place, velocity = self.home, 0 * velocity
+            elif far > self.wide:  # too far: wait at the border
                 place, velocity, back = self.home + away * self.wide / far, 0 * velocity, max(back, 0.08)
             way, w = arm.error(place - back * z, turn)
             # only across the fingers it has to be exact: there are 14 mm of space on each side
             across, _, ahead = np.abs(turn.T @ way)
             self.beside = across
-            near = across < 0.010 and abs(way[2]) < 0.020
+            near = across < 0.010 and abs(way[2]) < 0.020 and not blind
             if close is None:
                 back = np.clip(back + (-0.25 if near else 0.15) * STEP, 0, self.away)
                 if back == 0 and near and ahead < 0.015:
@@ -428,13 +471,12 @@ class Job:
 
     def let_go(self):
         """brings the lamp to where the wind lets it hang, so that it does not swing much, and lets go"""
-        arm, rest = self.w.left, np.mean(self.seen[-1000:], 0)
+        arm, rest = self.w.left, self._rest()
         if self.holds_lamp():
             yield from arm.move_straight(rest, self.tilted, 0.08)
             yield from arm.wait(0.5)
         yield from arm.grip(False)
-        place, turn, _ = arm.pose()
-        yield from arm.move_straight(place - self.away * turn[:, 2], turn, 0.4)
+        yield from self._back(arm, self.away)
         self.see_lamp(rest)
         yield from self._park_left()
 
@@ -443,11 +485,21 @@ class Job:
         self.bad.append(self.held_from)
         arm = self.w.left
         yield from arm.grip(False, 0.3)
-        place, turn, _ = arm.pose()
-        yield from arm.move_straight(place - 0.15 * turn[:, 2], turn, 0.4)
-        self.see_lamp(np.mean(self.seen[-1000:], 0))
+        yield from self._back(arm, 0.15)
+        self.see_lamp(self._rest())
         yield from self._park_left()
         yield from self.watch(4)
+
+    def _back(self, arm, far):
+        """straight away from the lamp, but it stops before it touches the other arm"""
+        (place, turn, _), before = arm.pose(), arm.angles.copy()
+        for k, _ in enumerate(arm.move_straight(place - far * turn[:, 2], turn, 0.4)):
+            if k % 5 == 0:  # every 20 ms: where will the arm be in 160 ms?
+                ahead_of_time, before = arm.angles + 8 * (arm.angles - before), arm.angles.copy()
+                if not self.plan.apart("left_", ahead_of_time):
+                    self.note("the other arm is behind it, stopping")
+                    return
+            yield
 
     def _park_left(self):
         """back to the pose for driving, if possible with much space around the lamp, because it swings"""
@@ -491,8 +543,10 @@ class Job:
     def hold_and_reach(self, bulb_at):
         """The left arm holds the lamp, the right gripper is below it. If one of them has no free way, the left one takes
         the lamp from another side."""
+        why = yield from self.learn_lamp()
+        if why:
+            return why
         self.plan.bulb_at = bulb_at
-        yield from self.watch(4)
         for _ in range(3):
             why = yield from self.catch()
             if why == "lamp not caught":
@@ -708,4 +762,4 @@ def _both(main, beside):
         yield
 
 
-__all__ = ["CABLE", "Job", "SOCKET"]
+__all__ = ["Job"]

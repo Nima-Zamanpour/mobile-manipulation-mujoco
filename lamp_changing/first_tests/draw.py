@@ -10,7 +10,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 from husky import STOWED  # noqa: E402
-from lidar import find_lamp, scan  # noqa: E402
+from lidar import OwnShape, find_lamp, scan  # noqa: E402
 from scene import HANG, SOCKET, Wind, build  # noqa: E402
 
 W, H = 800, 560
@@ -88,7 +88,10 @@ if __name__ == "__main__":
     wind.blow(d, 2)
     wind.blow(d, 2, lambda: points.append(scan(m, d, random)))
     turns = len(points)
-    points, own = (np.concatenate(p) for p in zip(*points))
+    points, shape = np.concatenate(points), OwnShape(random)
+    body = d.body("robot").xmat.reshape(3, 3)
+    mine = shape.covers((points - d.site("lidar").xpos) @ body, shape.measure(m, d))
+    points, own = points[~mine], points[mine]
     found = np.array(find_lamp(points, own, d.site("lidar").xpos, turns)[0][1:])
     search = view(m, d, ([1.3, 1.7, 0.9], 6.6, 62, -16))
     seen = cloud(points, found, ([1.2, 2.0, 0.9], 7.5, 62, -22))

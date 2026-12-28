@@ -217,6 +217,8 @@ class Painter:
 
     def __init__(self, view, seed, lamps):
         self.view, self.seed, self.lamps, self.scenes = view, seed, lamps, {}
+        self.look = mujoco.MjvOption()
+        self.look.sitegroup[:] = 0  # marks of the simulator, such as a ball between the fingers. No camera sees them
         self.scene(False)
 
     def scene(self, day):
@@ -254,7 +256,7 @@ class Painter:
             camera.lookat[:] = [*pose[:2], 0.9]
             camera.azimuth, camera.elevation = np.degrees(pose[2]) + orbit[0], orbit[1]
             camera.distance = orbit[2]
-        renderer.update_scene(d, camera)
+        renderer.update_scene(d, camera, self.look)
         renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = lights["shadows"]
         leave_out_tiny(m, renderer.scene)
         picture = renderer.render()

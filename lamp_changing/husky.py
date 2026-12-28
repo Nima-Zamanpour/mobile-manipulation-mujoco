@@ -25,6 +25,9 @@ BASE = WHEEL - 0.03282  # height of the Husky's own origin
 PLATE = BASE + 0.224 + 0.0064  # top of its mounting plate
 MOUNT = 0.40  # lifts both arms, so that they reach a lamp at 1.5 m
 ARMS = {"left_": 0.2, "right_": -0.2}  # sideways from the middle
+# degrees, how far the cameras are tilted towards the fingers. The left one sees more of the shade, the right one the whole
+# shade from below with the socket in it
+TILT = {"left_": 30, "right_": 15}
 PADS = 0.145 + 0.0108  # from the flange to the middle of the finger pads
 
 
@@ -131,7 +134,8 @@ def _tool(spec, flange, side):
     t = flange.add_body(name=side + "head", quat=[np.sqrt(0.5), 0, 0, np.sqrt(0.5)], gravcomp=1)
     t.add_geom(type=BOX, pos=[0.050, 0, 0.012], size=[0.040, 0.020, 0.004], rgba=STEEL, **SHOW)
     t.add_geom(type=BOX, pos=[0.082, 0, 0.026], size=[0.0125, 0.045, 0.0125], rgba=[0.75, 0.76, 0.78, 1], **SHOW)
-    aim = np.array([-0.082, 0, 0.21])
+    tilt = np.radians(TILT[side])
+    aim = np.array([-np.sin(tilt), 0, np.cos(tilt)])
     t.add_camera(name=side + "camera", pos=[0.082, 0, 0.040], quat=_look(-aim, [0, 1.0, 0]), fovy=42)
     for y in (-0.062, 0.062):
         t.add_geom(type=CYLINDER, pos=[0.080, y, 0.028], size=[0.013, 0.022, 0], rgba=DARK, **SHOW)

@@ -13,6 +13,7 @@ from change import Change  # noqa: E402
 from garden import build_garden, fold_arms  # noqa: E402
 from night import Bulbs, Night  # noqa: E402
 from scene import Wind  # noqa: E402
+from world import from_afar  # noqa: E402
 
 
 def one(seed, on_step=None):
@@ -27,12 +28,16 @@ def one(seed, on_step=None):
     b = m.body("robot").id
     m.body_pos[b, :2], m.body_quat[b] = [x, y], [np.cos(a / 2), 0, 0, np.sin(a / 2)]
     mujoco.mj_forward(m, d)
+    known = from_afar(m, g.joints, g.hooks[k], np.array([x, y]), Wind(m, seed=seed + 1), r)
+    if known is None:
+        return seed, "not on the map", False, 0, round(time.time() - t), 0, {}, []
+    known = known.seen_from(*(np.array([x, y, a]) + r.normal(0, [0.03, 0.03, np.radians(0.5)])))  # SLAM is not exact
     bulbs, wind, slots = Bulbs(m, d, 4), Wind(m, seed=seed), [0, 1, 2, 3]
     for _ in range(300):  # the lamps begin to swing
         wind.gust_for(0.01)
         bulbs.rest()
         mujoco.mj_step(m, d, 10)
-    w = Night(g, d, bulbs, k, (x, y, a), wind, seed)
+    w = Night(g, d, bulbs, k, (x, y, a), wind, known, seed)
     j = Change(w, slots)
     w.on_step = on_step
     says = w.run(j.change())

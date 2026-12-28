@@ -103,14 +103,18 @@ class Arm:
 
     def move_joints(self, goal, speed=1.0):
         """`speed` is the highest one of the hand, in m/s"""
-        start, goal = self.angles.copy(), np.array(goal)
+        for angles in self.path(self.angles.copy(), goal, speed):
+            self.aim(angles)
+            self.feel()
+            yield
+
+    def path(self, start, goal, speed=1.0):
+        """the angles after every STEP on the way to a goal"""
+        goal = np.array(goal)
         way = [self.pose(start + t * (goal - start))[0] for t in np.linspace(0, 1, 30)]
         fastest = 29 * np.linalg.norm(np.diff(way, axis=0), axis=1).max()
         seconds = max(0.4, 1.9 * abs(goal - start).max() / JOINT_SPEED, 1.9 * fastest / speed)
-        for part in smooth(seconds):
-            self.aim(start + part * (goal - start))
-            self.feel()
-            yield
+        return start + smooth(seconds)[:, None] * (goal - start)
 
     def move_straight(self, place, frame, speed=0.12):
         start, now, _ = self.pose()

@@ -38,7 +38,7 @@ class Change(Job):
 
     def _empty_hand(self):
         yield from self.watch(3)
-        self.see_lamp(np.mean(self.seen[-1000:], 0))
+        self.see_lamp(self._rest())
         self.plan.swings = self._swings()
         if self.holds_bulb():
             yield from self.put_away(search=600)

@@ -1,11 +1,13 @@
-"""The simulated job: robot, swinging lamp and bulb. What the robot sees comes with noise and delay (see Eyes)."""
+"""The simulated job: robot, swinging lamp and bulb. The robot only gets what its sensors measure (see Lidar and Eyes)."""
 
 import mujoco
 import numpy as np
 from bulb import DEPTH, GLASS_AT, PITCH
 from husky import PADS, STOWED
+from lamp_map import LampMap, look
+from lidar import OwnShape, scan
 from robot import STEP, Arm
-from scene import HANG, NECK, SOCKET, Wind, build
+from scene import HANG, SOCKET, Wind, build
 
 
 def kinds(m, prefix=""):
@@ -26,41 +28,95 @@ def kinds(m, prefix=""):
 
 
 class Eyes:
-    """Stands in for the camera until the vision is built: 30 pictures per second that arrive 60 ms late, with noise
-    and an error that stays the same during a job."""
+    """Stands in for the right gripper camera until the vision is built. It only sees the socket, once the left arm holds the
+    lamp: pictures arrive 60 ms late, with noise and an error that stays the same during a job."""
 
     def __init__(self, world, random):
-        self.world, self.random = world, random
-        self.neck_error, self.socket_error = (
-            random.normal(0, 0.003, 3),
-            random.uniform(-1, 1, 3) * [0.002, 0.002, 0.002],
-        )
+        self.world, self.random, self.old = world, random, []
+        self.socket_error = random.uniform(-1, 1, 3) * 0.002
         self.tilt_error = random.normal(0, np.radians(0.7), 3) * [1, 1, 0]
-        self.old = []
 
     def look(self):
         d = self.world.d
-        self.old.append((d.time, *self.world.true_lamp()))
+        self.old.append((d.time, *self.world.true_socket()))
         while len(self.old) > 1 and self.old[1][0] <= d.time - 0.06:
             self.old.pop(0)
 
-    def neck(self):
-        """when the picture was taken, and where the neck of the lamp was"""
-        t, neck, *_ = self.old[0]
-        return t, neck + self.neck_error + self.random.normal(0, 0.003, 3)
-
     def socket(self):
         """opening of the socket and the direction into it, average of a few pictures"""
-        *_, place, axis = self.old[0]
+        _, place, axis = self.old[0]
         axis = axis + self.tilt_error
         return place + self.socket_error + self.random.normal(0, 0.0005, 3), axis / np.linalg.norm(axis)
+
+
+class Lidar:
+    """The lidar while the robot is parked. It turns 20 times per second then, and a turn arrives 40 ms late. It is not
+    mounted exactly as the robot believes. The arms hide a part of the lamp, and OwnShape takes out the points on them."""
+
+    EVERY, LATE, NEAR = 0.05, 0.04, 2.5  # s, s, m
+
+    def __init__(self, world, random):
+        self.world, self.random, self.shape = world, random, OwnShape(random)
+        self.crooked, self.next, self.waiting = random.normal(0, 0.003, 3), 0.0, []
+        self.on = False  # only saves computing time when nobody needs it
+
+    def look(self):
+        w, t = self.world, self.world.d.time
+        if not self.on or t < self.next:
+            return
+        self.next = t + self.EVERY - STEP / 2
+        eye = w.d.site("lidar").xpos
+        p = w.to_robot(scan(w.true_m, w.true_d, self.random)) - eye
+        p = p[np.linalg.norm(p, axis=1) < self.NEAR]
+        p = p[~self.shape.covers(p, self.shape.measure(w.m, w.d))]
+        self.waiting.append((t, p + np.cross(self.crooked, p) + eye))
+
+    def new(self):
+        """all turns that have arrived since the last call: when they were taken, and their points"""
+        now = self.world.d.time - self.LATE
+        new, self.waiting = [x for x in self.waiting if x[0] <= now], [x for x in self.waiting if x[0] > now]
+        return new
+
+
+def from_afar(m, names, lamp, parked, wind, random):
+    """What the map would say about the lamp next to a parked robot: it looked at it from some places a few meters away,
+    and never knew exactly where it stood. `lamp` only decides from where it looks. Returns None if it finds no lamp"""
+    d, b, lamps = mujoco.MjData(m), m.body("robot").id, LampMap()
+    before = m.body_pos[b].copy(), m.body_quat[b].copy(), m.opt.wind.copy()
+    shape = OwnShape(random)
+    for side, q in STOWED.items():
+        for n, x in zip(names, q):
+            d.joint(side + n).qpos[0] = x
+    angles = None
+    for k in range(10):
+        a = random.uniform(-np.pi, np.pi)
+        x, y = lamp[:2] - random.uniform(2.8, 4.2) * np.array([np.cos(a), np.sin(a)])
+        m.body_pos[b, :2], m.body_quat[b] = [x, y], [np.cos(a / 2), 0, 0, np.sin(a / 2)]
+        mujoco.mj_forward(m, d)
+        angles, turns = shape.measure(m, d) if angles is None else angles, []
+        wind.blow(d, 1.5, lambda turns=turns: turns.append(scan(m, d, random)))
+        p, eye, body = np.concatenate(turns), d.site("lidar").xpos, d.body("robot").xmat.reshape(3, 3)
+        p = (p - eye) @ body
+        mine = shape.covers(p, angles)
+        x, y, a = np.array([x, y, a]) + random.normal(0, [0.03, 0.03, np.radians(0.5)])  # where it thinks it is
+        c, s = np.cos(a), np.sin(a)
+        eye = np.array([x, y, 0]) + np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ (body.T @ (eye - m.body_pos[b]))
+        eye[2] = d.site("lidar").xpos[2]
+        p = p @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]).T + eye
+        lamps.picture(*look(p[~mine], p[mine], eye, len(turns)))
+        sure = [x.known for x in lamps.sure if x.known]
+        if k > 1 and sure:
+            break
+    m.body_pos[b], m.body_quat[b], m.opt.wind[:] = before
+    near = [x for x in sure if np.hypot(*(x.hook[:2] - parked[:2])) < 1.2]
+    return min(near, key=lambda x: np.hypot(*(x.hook[:2] - parked[:2]))) if near else None
 
 
 class World:
     def __init__(self, seed=0, at=(0.6, 0.0), wind=(4.0, 1.5), hang=HANG, night=True, pole=0.0):
         r = self.random = np.random.default_rng(seed)
-        self.hang = np.array(hang)
-        self.m, self.names = build([hang[0] - at[0], hang[1] - at[1]], 0.0, hang, night, bulb=True, pole=pole)
+        self.robot_at = np.array([hang[0] - at[0], hang[1] - at[1]])
+        self.m, self.names = build(self.robot_at, 0.0, hang, night, bulb=True, pole=pole)
         self.d = mujoco.MjData(self.m)
         for side, q in STOWED.items():
             for n, x in zip(self.names, q):
@@ -71,20 +127,26 @@ class World:
         for arm in self.arms.values():
             arm.aim(arm.angles)
         way = r.uniform(0, 2 * np.pi)
-        self.true_m, self.true_d, self.prefix = self.m, self.d, ""  # here the robot knows the real scene
+        self.true_m, self.true_d, self.prefix = self.m, self.d, ""
         self.wind = Wind(self.m, (wind[0] * np.cos(way), wind[0] * np.sin(way), 0), wind[1], seed)
-        self.eyes = Eyes(self, r)
+        self.known = from_afar(
+            self.m, self.names, hang, self.robot_at, Wind(self.m, self.wind.mean, wind[1], seed + 1), r
+        )
+        self.eyes, self.lidar = Eyes(self, r), Lidar(self, r)
         self.eyes.look()
         self.on_step, self.bumps, self.hardest = None, {}, 0.0
         for name, x in kinds(self.m).items():
             setattr(self, name, x)
         self.true = kinds(self.m)
 
-    def true_lamp(self):
-        """neck, opening of the socket and the direction into it, as seen from the origin of the skills"""
-        d, socket = self.true_d, self.true_d.body(self.prefix + "socket")
-        up = d.body(self.prefix + "lamp").xmat.reshape(3, 3) @ [0, 0, 0.01]
-        return d.geom(self.prefix + "neck").xpos + up, socket.xpos.copy(), socket.xmat.reshape(3, 3)[:, 2].copy()
+    def true_socket(self):
+        """opening of the socket and the direction into it, as seen from the origin of the skills"""
+        socket = self.true_d.body(self.prefix + "socket")
+        return socket.xpos.copy(), socket.xmat.reshape(3, 3)[:, 2].copy()
+
+    def to_robot(self, points):
+        """from the real scene to the origin of the skills"""
+        return points
 
     # Running
 
@@ -107,7 +169,7 @@ class World:
         for _ in range(round(STEP / m.opt.timestep)):
             mujoco.mj_step(m, d)
         self._watch()
-        self.eyes.look()
+        self.eyes.look(), self.lidar.look()
         if self.on_step:
             self.on_step()
 
@@ -170,4 +232,4 @@ class World:
         return float(np.linalg.norm(glass)) < 0.015
 
 
-__all__ = ["DEPTH", "NECK", "SOCKET", "World"]
+__all__ = ["DEPTH", "SOCKET", "World", "from_afar"]

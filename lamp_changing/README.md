@@ -1,7 +1,7 @@
 # Changing a light bulb at night, in the wind
 
-**Status: step 3 of 5. The robot maps an unknown garden, parks at each lamp and changes its bulb, all in one simulation. The
-cameras are still a stand-in.**
+**Status: step 3 of 5. The robot maps an unknown garden, parks at each lamp and changes its bulb, all in one simulation. It
+finds, follows and grips the lamp with its lidar only. The camera that sees the socket and the bulb is still a stand-in.**
 
 A mobile robot with two arms finds a hanging lamp in the dark with its 3D lidar, drives there and turns on its flashlights.
 One arm holds the swinging lamp, the other one unscrews the old bulb and screws in a new one.
@@ -16,7 +16,7 @@ One arm holds the swinging lamp, the other one unscrews the old bulb and screws 
 | Arms | 2 x Universal Robots UR5e |
 | Grippers | 2 x Robotiq 2F-85 |
 | Lidar | Ouster OS1, 45 degrees field of view |
-| Gripper cameras | Intel RealSense D435, drawn as a box of the real size |
+| Gripper cameras | Intel RealSense D435, drawn as a box of the real size. The left one is tilted by 30 degrees to see the shade while it grips, the right one by 15 degrees to see the whole shade from below |
 
 ![The robot below a lamp, drawn before the arms could move](concept.png)
 
@@ -47,8 +47,13 @@ go, turns back and grips again. Then the right arm goes away, and the left one l
 
 How it works:
 
-- **Predicting the swing:** a Kalman filter with the motion of a pendulum. Pictures arrive 60 ms late, so the arm aims at
-  where the lamp is going to be.
+- **Seeing the lamp:** only with the lidar ([lamp_watch.py](lamp_watch.py)). In the first 4 seconds, the robot learns the
+  outline of the lamp and where it hangs from. After that, every turn of the lidar tells how the lamp hangs. It does not know
+  the lamp beforehand, only that it is round and has a narrow part above the shade.
+- **Predicting the swing:** a pendulum curve through the last few turns. The lidar turns 20 times per second and a turn arrives
+  40 ms late, so the arm aims at where the lamp is going to be.
+- **Giving way:** a gust can push the lamp farther than before. On its way to the lamp, the left arm looks ahead all the time and
+  goes back until the lamp is gone.
 - **Free ways:** two search trees grow towards each other (RRT-Connect). The way has to be free wherever the lamp swings to,
   and with open and with closed fingers.
 - **Screwing:** the arm pushes with 5 N and gives in sideways, as the force mode of a UR5e. First backwards as far as
@@ -56,8 +61,8 @@ How it works:
 - **Noticing mistakes:** after each turn it pulls with 10 N and checks how far the bulb has risen. If the thread did not
   catch, it starts again. If there is no free way, it takes the lamp from another side, and if that does not help, it stops.
 
-What is still missing in this step: the place of the lamp and the socket comes from a stand-in for the cameras, with noise,
-a fixed error and delay. The hanging lamp sometimes touches the arm that holds it lightly.
+The table is from an earlier version, in which the place of the lamp came from the simulation. What is still missing: the
+place of the socket and whether a bulb is in it come from a stand-in for the camera, with noise, a fixed error and delay. The hanging lamp sometimes touches the arm that holds it lightly.
 
     ./run.sh python3 lamp_changing/first_tests/test_screw.py in 0 12
     ./run.sh python3 lamp_changing/first_tests/test_screw.py out 0 12
@@ -87,7 +92,7 @@ Not shown yet:
 - In the test of the gripper alone, a simple wrist with limited force stands in for the arm, and the socket does not move.
 - In the picture the arms are only posed.
 - All lidar tests are in the same garden.
-- In the gripper camera, the bulb hides a part of the socket. The camera may have to move, or the other arm looks too.
+- In the camera of the right gripper, the bulb in the hand hides the lower part of the shade, but not the socket.
 
 ## Drive it by hand
 
@@ -159,6 +164,8 @@ and four lamps, in other places for every seed. It drives on its own until it ha
   looked like a lamp. In the five nights of step 3, it found 20 of 20 lamps and none wrong.
 - **3D map** ([map_3d_node.py](nodes/map_3d_node.py)): all lidar points in cubes of 8 cm, at the positions from the 2D SLAM.
   It is only for looking at so far. `ply:=FILE` saves it when the robot has seen everything.
+- **The robot sees itself:** the arms block the lidar like everything else. The robot finds out which points are its own from its
+  model and the measured joint angles ([lidar.py](lidar.py)). It misses 1 of 9500 of them.
 - **A gyro is needed:** `slam_toolbox` only corrects the position after the robot has moved, not while it turns on the spot.
   With the heading from the wheels alone, it was up to 14 degrees off after a turn.
 - **Two flat scans:** the SLAM only gets what stands still. Lamps that swing would blur the map, but Nav2 has to know them.
@@ -241,12 +248,25 @@ Three things are not good yet, the first two in garden 309:
 - **The rack matters:** a rack that only held the cap let the bulbs lean up to 13 degrees. Then the thread did not catch in 6 of 6
   jobs. A ring that carries the glass solved it.
 
+**With the lidar instead of the true place of the lamp**, on numbers that were not used before:
+
+| | |
+|---|---|
+| Whole night with ROS (garden 311) | 4 of 4 bulbs in 951 s, each at the first parking place, nothing touched while driving |
+| Whole change in a garden (30 to 41) | 10 of 12. In the other two, the right arm found no way to the box with the old bulb |
+| Screw in, screw out (2000 to 2004) | 10 of 10 |
+| Lamp caught | in all of them, in one only after 5 misses and from another side |
+| Neck of the lamp, sideways | about 5 mm off, in 24 recorded swings and the test |
+
+On gardens 6 to 21, the version with the true place did 11 of 16 and this one 12 of 16. So the way to the box is an older problem.
+When it happens, the robot lets go of the lamp, puts the bulb away and parks somewhere else.
+
 What is simple here:
 
 - While the arms plan a way (up to about a minute of computing), the simulated time stands still.
 - Only the bulb that the robot works with has real contacts. The others in the rack, in the box and in the lamps are only shown.
 - The arms know bushes and trees only through the parking place, which must be free on the map. They do not see them themselves.
-- The arms get the place of the lamp and the pole from a stand-in for the cameras, not from the lidar map.
+- The place of the socket and the state of the bulb come from a stand-in for the camera.
 
     ./run.sh ros2 launch lamp_changing/launch/map.launch.py seed:=1 rviz:=true
     ./run.sh python3 lamp_changing/first_tests/test_night.py 1 2700 night.json

@@ -6,7 +6,7 @@ import numpy as np
 from husky import BOX_AT, BOX_TOP, PADS, RACK, RACK_GLASS
 from robot import STEP, Arm
 from scene import build
-from world import Eyes, World, kinds
+from world import Eyes, Lidar, World, kinds
 
 OLD, NEW, LIT = [0.45, 0.42, 0.35, 0.9], [1, 1, 0.9, 0.7], [1.0, 0.9, 0.45, 1]
 
@@ -52,9 +52,9 @@ class Bulbs:
 
 
 class Night(World):
-    """A place where the robot has parked below lamp `k`"""
+    """A place where the robot has parked below lamp `k`. `known` is what its map says about it, as seen from the robot"""
 
-    def __init__(self, garden, d, bulbs, k, pose, wind, seed=0, lamp_empty=False):
+    def __init__(self, garden, d, bulbs, k, pose, wind, known, seed=0, lamp_empty=False):
         self.random, self.bulbs, self.k = np.random.default_rng(seed), bulbs, k
         self.true_m, self.true_d, self.prefix, self.wind = garden.model, d, f"{k}_", wind
         x, y, a = pose
@@ -62,15 +62,15 @@ class Night(World):
             np.array([x, y, 0]),
             np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]),
         )
-        self.hang = self.turn.T @ (garden.hooks[k] - self.at)
-        self.m, self.names = build((0, 0), 0.0, self.hang, bulb=True, pole=garden.poles[k] - a, garden=False)
+        self.known, self.robot_at = known, np.zeros(2)
+        self.m, self.names = build((0, 0), 0.0, known.hook, bulb=True, garden=False)
         self.d = mujoco.MjData(self.m)
         self._pair_up()
         self.sync()
         self.arms = {side: Arm(self.m, self.d, side, self.names, self.random) for side in ("left_", "right_")}
         self.left, self.right = self.arms.values()
         self.d.ctrl[self.motors[1]] = d.ctrl[self.motors[0]]
-        self.eyes = Eyes(self, self.random)
+        self.eyes, self.lidar = Eyes(self, self.random), Lidar(self, self.random)
         self.eyes.look()
         self.on_step, self.bumps, self.hardest = None, {}, 0.0
         for name, value in kinds(self.m).items():
@@ -99,9 +99,12 @@ class Night(World):
         d.sensordata[self.felt[1]], d.time = t.sensordata[self.felt[0]], t.time
         mujoco.mj_kinematics(self.m, d)
 
-    def true_lamp(self):
-        neck, socket, axis = super().true_lamp()
-        return self.turn.T @ (neck - self.at), self.turn.T @ (socket - self.at), self.turn.T @ axis
+    def true_socket(self):
+        socket, axis = super().true_socket()
+        return self.turn.T @ (socket - self.at), self.turn.T @ axis
+
+    def to_robot(self, points):
+        return (points - self.at) @ self.turn
 
     def command(self):
         self.true_d.ctrl[self.motors[0]] = self.d.ctrl[self.motors[1]]
@@ -109,7 +112,7 @@ class Night(World):
     def measure(self):
         self.sync()
         self._watch()
-        self.eyes.look()
+        self.eyes.look(), self.lidar.look()
 
     def tick(self):
         """only for tests without ROS. Otherwise the garden does it"""
