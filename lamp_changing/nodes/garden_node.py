@@ -39,10 +39,10 @@ from tf2_ros import (
 from visualization_msgs.msg import MarkerArray
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from change import Change  # noqa: E402
 from garden import START, build_garden, fold_arms  # noqa: E402
 from husky import RACK  # noqa: E402
 from lamp_map import from_markers  # noqa: E402
+from learn_grab.grab import LearnedChange  # noqa: E402
 from lidar import OwnShape, flat_scan, scan  # noqa: E402
 from night import Bulbs, Night  # noqa: E402
 from robot import STEP  # noqa: E402
@@ -144,7 +144,7 @@ class GardenNode(Node):
         k = int(np.hypot(*(np.array(self.garden.hooks)[:, :2] - self.pose[:2]).T).argmin())
         seed, empty = len(self.jobs), k in self.empty
         self.arms = Night(self.garden, self.d, self.bulbs, k, self.pose, self.wind, known, seed, empty)
-        self.job = Change(self.arms, self.slots, k in self.empty)
+        self.job = LearnedChange(self.arms, self.slots, k in self.empty)
         self.job.tell = lambda text: self.get_logger().info(f"arms: {text}")
         self.motion, self.began = self.job.change(), self.d.time
         response.message = await self.answer

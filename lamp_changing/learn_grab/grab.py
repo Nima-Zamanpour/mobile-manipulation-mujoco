@@ -7,19 +7,38 @@ import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 from change import Change  # noqa: E402
-from fast import CLOSING, EVERY, joint_speed  # noqa: E402
 from net import Policy  # noqa: E402
 from robot import STEP  # noqa: E402
-from sense import Sense  # noqa: E402
+from sense import CLOSING, EVERY, Sense, beyond, joint_speed  # noqa: E402
 from skills import HELD, TOUCH, _both  # noqa: E402
 
 
 class LearnedChange(Change):
-    policy: Policy
+    policy = Policy.load(Path(__file__).resolve().parent / "grab.npz")
+    trail: tuple = (None, [])  # where the arm waited, and all its angles since then, every 20 ms
+
+    def _way_back(self, arm, until):
+        """goes back the way it came, because nothing was there. Leaves out where it only moved to and fro"""
+        trail, k = self.trail[1], len(self.trail[1]) - 1
+        while k > 0 and not until():
+            near = np.flatnonzero(np.abs(np.array(trail[:k]) - trail[k]).max(1) < 0.04)
+            k = int(near[0]) if len(near) else k - 1
+            start = arm.angles.copy()
+            for part in np.linspace(0, 1, max(EVERY, int(np.ceil(abs(trail[k] - start).max() / (0.8 * STEP)))) + 1)[1:]:
+                self._look()
+                arm.aim(start + part * (trail[k] - start))
+                arm.feel()
+                yield
+        del trail[k + 1 :]
+
+    def _outside(self, arm, turn):
+        return beyond(arm.pose()[0], self.home, turn, self.wide) > 0
 
     def _follow_and_close(self, arm, turn, patience=12.0):
         w, lamp, start, finger = self.w, self.lamp, self.w.d.time, 0.0
         sense = Sense(lamp.hook, lamp.below, self._rest(), self.home, turn, self.away, self.wide, start)
+        if self.trail[0] is not self.held_from:
+            self.trail = self.held_from, [self.held_from.copy()]
         k, hits, closed, before, self.beside = 0, 0, 0.0, arm.angles.copy(), 0.0
         while w.d.time - start < patience:
             self._look()
@@ -33,10 +52,12 @@ class LearnedChange(Change):
                 speed = joint_speed(jac, frame, action)
                 self.beside = abs(turn[:, 0] @ (sense.at(w.d.time)[0] - place))
                 ahead_of_time, before = arm.angles + 3 * (arm.angles - before), arm.angles.copy()
-                if finger < 1 and not self.plan.apart("left_", ahead_of_time):
+                if not self.plan.apart("left_", ahead_of_time):
                     self.note("too close to the other arm, going back")
-                    yield from _both(arm.move_joints(self.held_from, 0.5), self.watch(30))
+                    yield from _both(arm.grip(False, 0.3), self.watch(1))
+                    yield from self._way_back(arm, lambda: False)
                     return False
+                self.trail[1].append(arm.angles.copy())
             arm.aim(arm.angles + speed * STEP)
             finger = float(np.clip(finger + (1 if action[6] > 0 else -1) * CLOSING * STEP, 0, 255))
             w.d.ctrl[arm.fingers] = finger
@@ -53,6 +74,8 @@ class LearnedChange(Change):
                     arm.aim(arm.angles + part * speed * STEP)
                     arm.feel()
                     yield
+                if self._outside(arm, turn):  # from there, the way below the hook was never checked
+                    yield from self._way_back(arm, lambda: not self._outside(arm, turn))
                 return True
             if closed > 0.5:
                 return True

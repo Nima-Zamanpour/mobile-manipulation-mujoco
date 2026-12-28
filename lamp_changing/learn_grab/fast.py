@@ -17,18 +17,13 @@ from bulb import DEPTH, add_bulb  # noqa: E402
 from husky import STOWED, add_robot, tune_motors  # noqa: E402
 from robot import STEP  # noqa: E402
 from scene import add_lamp, add_pole, empty  # noqa: E402
-from sense import Sense  # noqa: E402
+from sense import CLOSING, EVERY, FAST, TURNING, Sense, beyond, joint_speed  # noqa: E402
 from skills import HELD, TOUCH  # noqa: E402
 
-EVERY = 5  # STEPs for each decision of the network, 20 ms
 DOWN = 0.86  # m below the true hook the pads should hold the lamp
-FAST, TURNING, CLOSING = (
-    0.6,
-    1.5,
-    255 * 1.6 / 0.35,
-)  # m/s, rad/s, and how fast the command of the fingers changes, per s
 PATIENCE = 12.0  # s, as for the current grab
 LATE, BETWEEN = 0.04, 0.05  # s, of the lidar
+ROOM = 0.05  # m, the left arm should stay so far away from the rest of the robot
 
 
 def model():
@@ -52,6 +47,9 @@ def model():
                     s.delete(x)
         m = s.compile()
     tune_motors(m, "left_", names)
+    for g in range(m.ngeom):  # tells when something is near, but without a force before it touches
+        if m.body(m.geom_bodyid[g]).name.startswith("right_") and m.geom_contype[g]:
+            m.geom_gap[g] = ROOM
     m.opt.density, m.opt.viscosity = 1.2, 1.8e-5
     m.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER  # twice as fast, and the motors are soft enough for it
     return m, names
@@ -108,6 +106,7 @@ class Fast:
         self.bias, self.noise = e["bias"][k], e["noise"][k]
         self.shift, self.offset = np.zeros(3), r.normal(0, [1.0] * 3 + [0.03] * 3)
         self.felt, self.times, self.slopes, self.waiting = np.zeros(6), [], [], []
+        self.hardest, self.nearest, self.twist, self.far = 0.0, ROOM, 0.0, 0.0  # only for the statistics
         self.finger, self.closed_for, self.hits, self.steps, self.missed = 0.0, 0.0, 0, 0, 0
         self.next, self.told, self.pushed = 0.0, False, False
         self.sense = Sense(
@@ -140,8 +139,9 @@ class Fast:
         self.place, self.frame = p.site_xpos[self.grip].copy(), p.site_xmat[self.grip].reshape(3, 3).copy()
 
     def _run(self, speed, finger):
-        """20 ms with constant joint speeds. Returns the hardest unwanted touch and whether the arm touched the robot itself"""
-        m, d, r, bad, itself = self.m, self.d, self.random, 0.0, False
+        """20 ms with constant joint speeds. Returns the hardest unwanted touch of the lamp and how much room there is between
+        the arm and the rest of the robot, at most ROOM"""
+        m, d, r, bad, room = self.m, self.d, self.random, 0.0, ROOM
         t = STEP * EVERY
         self.now += -t * self.now / 1.5 + r.normal(0, 1, 3) * [1, 1, 0.15] * self.gust * np.sqrt(2 * t / 1.5)
         m.opt.wind[:] = self.mean + self.now
@@ -162,7 +162,8 @@ class Fast:
                 arm, tool, lamp = (x[a] | x[b] for x in (self.is_arm, self.is_tool, self.is_lamp))
                 wrong = arm | (tool & ~lamp & ~(self.is_tool[a] & self.is_tool[b]))
                 for i in np.flatnonzero(wrong):
-                    itself |= not lamp[i]
+                    if not lamp[i]:
+                        room = min(room, d.contact.dist[i])
                     if lamp[i]:
                         f = np.zeros(6)
                         mujoco.mj_contactForce(m, d, i, f)
@@ -173,7 +174,7 @@ class Fast:
         while self.waiting and self.waiting[0][0] <= d.time - LATE + 1e-6:
             t, slope = self.waiting.pop(0)
             self.times.append(t), self.slopes.append(slope)
-        return bad, itself
+        return bad, room
 
     def _neck(self):
         down = -self.d.xmat[self.lamp].reshape(3, 3)[:, 2]
@@ -228,7 +229,7 @@ class Fast:
         """Returns what the network sees, the reward, and None or how it ended"""
         action = np.clip(action, -1, 1)
         self.pushed = False
-        bad, itself = self._run(self.speed(action), 1.0 if action[6] > 0 else -1.0)
+        bad, room = self._run(self.speed(action), 1.0 if action[6] > 0 else -1.0)
         d, self.steps = self.d, self.steps + 1
         width = d.qpos[self.driver]
         self.closed_for = self.closed_for + STEP * EVERY if self.finger > 254 else 0.0
@@ -237,31 +238,30 @@ class Fast:
         reward = 2 * (worth - self.worth) - 0.02 - 0.003 * ((action - self.last)[:6] ** 2).sum()
         self.worth = worth
         push = np.linalg.norm(d.sensordata[self.sensor[:3]])
-        reward -= 0.002 * max(0, push - 20) + 0.005 * bad
+        reward -= 0.002 * max(0, push - 20) + 0.02 * bad + 0.1 * (1 - max(0, room) / ROOM)
+        twist = np.arccos(np.clip((np.trace(self.sense.turn.T @ self.frame) - 1) / 2, -1, 1))  # from how it waited
+        # only near where it waited did the planner check that the arm is free
+        far = np.clip(beyond(self.place, self.sense.home, self.sense.turn, self.sense.wide) / 0.05, 0, 1)
+        reward -= 0.02 * twist + 0.05 * far
         if self.closed_for > 0.45 and not self.told:  # closed, but not around the neck
             self.told = True
             self.missed += 1
-            reward -= 1.0
+            reward -= 3.0
         if self.closed_for > 0.4 and HELD[0] < width < HELD[1]:
             x, y, z = self.way
             good = abs(x) < 0.012 and abs(y) < 0.03 and -0.015 < z < 0.02
-            reward += 10 + 2 * np.exp(-((z / 0.008) ** 2)) if good else -2
+            reward += 10 + 2 * np.exp(-((z / 0.008) ** 2)) - 3 * min(1, twist) - 3 * far if good else -4
             end = "caught" if good else "badly held"
-        elif itself:
-            reward, end = reward - 8, "touched itself"
-        elif self.pushed or bad > 80 or push > 200:
-            reward, end = reward - 8, "pushed"
+        elif room < 0:
+            reward, end = reward - 12, "touched itself"
+        elif self.pushed or bad > 60 or push > 200:
+            reward, end = reward - 10, "pushed"
         elif d.time - self.start > PATIENCE:
             end = "too late"
         self.last = action
+        self.hardest, self.nearest, self.twist = max(self.hardest, bad), min(self.nearest, room), twist
+        self.far = far
         return self._look(), float(reward), end
-
-
-def joint_speed(jac, frame, action):
-    """as Arm.drift: which joint speeds move the gripper as the network wants it"""
-    way = np.r_[FAST * (frame @ action[:3]), TURNING * (frame @ action[3:6])]
-    speed = jac.T @ np.linalg.solve(jac @ jac.T + 1e-5 * np.eye(6), way)
-    return speed * min(1, np.pi / max(1e-9, abs(speed).max()))
 
 
 class Expert:

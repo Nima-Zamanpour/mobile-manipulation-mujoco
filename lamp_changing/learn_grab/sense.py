@@ -1,4 +1,4 @@
-"""What the network gets to know, 50 times per second. The training, the recordings and the real grab all use this, so the numbers
+"""What the network gets to know and what it decides, 50 times per second. The training, the recordings and the real grab all use this, so the numbers
 always mean the same. All of it comes from the sensors of the robot: the lidar (LampWatch), the encoders, the width of the
 gripper and the force sensor. Directions are those of the gripper: x is how the fingers close, z is ahead."""
 
@@ -8,6 +8,9 @@ TURNS = 6  # of the lidar, that the network sees directly
 AHEAD = 0.04, 0.12, 0.25  # s, for these times the network gets a prediction
 MEMORY = 0.15  # s, as in LampWatch
 FAR = 0.6  # s, no prediction goes further than this after the last turn
+EVERY = 5  # STEPs for each decision of the network, 20 ms
+FAST, TURNING = 0.6, 1.5  # m/s and rad/s, the fastest the network can move the hand
+CLOSING = 255 * 1.6 / 0.35  # how fast the command of the fingers changes, per s
 
 
 class Sense:
@@ -72,3 +75,16 @@ class Sense:
                 [(now - self.start) / 12],
             ]
         ).astype(np.float32)
+
+
+def beyond(place, home, turn, wide):
+    """how far the gripper is ahead of the area that the planner checked, or beside it"""
+    side, _, ahead = turn.T @ (place - home)
+    return np.hypot(side, max(0, ahead)) - wide
+
+
+def joint_speed(jac, frame, action):
+    """as Arm.drift: which joint speeds move the gripper as the network wants it"""
+    way = np.r_[FAST * (frame @ action[:3]), TURNING * (frame @ action[3:6])]
+    speed = jac.T @ np.linalg.solve(jac @ jac.T + 1e-5 * np.eye(6), way)
+    return speed * min(1, np.pi / max(1e-9, abs(speed).max()))

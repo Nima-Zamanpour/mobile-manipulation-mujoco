@@ -9,14 +9,14 @@ import mujoco
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from change import Change  # noqa: E402
 from garden import build_garden, fold_arms  # noqa: E402
+from learn_grab.grab import LearnedChange  # noqa: E402
 from night import Bulbs, Night  # noqa: E402
 from scene import Wind  # noqa: E402
 from world import from_afar  # noqa: E402
 
 
-def one(seed, on_step=None):
+def one(seed, on_step=None, job=LearnedChange):
     t, r = time.time(), np.random.default_rng(seed)
     g = build_garden(seed)
     m, d, k = g.model, mujoco.MjData(g.model), int(r.integers(4))
@@ -38,7 +38,7 @@ def one(seed, on_step=None):
         bulbs.rest()
         mujoco.mj_step(m, d, 10)
     w = Night(g, d, bulbs, k, (x, y, a), wind, known, seed)
-    j = Change(w, slots)
+    j = job(w, slots)
     w.on_step = on_step
     says = w.run(j.change())
     good = w.finish()

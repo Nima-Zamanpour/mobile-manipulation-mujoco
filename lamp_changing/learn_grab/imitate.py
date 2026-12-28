@@ -10,10 +10,10 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-from fast import EVERY, FAST, TURNING, Expert, Fast, model, turned
+from fast import Expert, Fast, model, turned
 from net import Net, Policy
 from robot import STEP
-from sense import Sense
+from sense import EVERY, FAST, TURNING, Sense
 
 
 class Hand:

@@ -139,7 +139,7 @@ def try_out(a):
         see, end, act = e.reset(k % len(e.starts["q"])), None, Expert()
         while not end:
             see, _, end = e.step(act(e) if policy is None else policy(see))
-        found.append((end, e.missed, e.d.time - e.start))
+        found.append((end, e.missed, e.d.time - e.start, e.hardest, e.nearest, e.far))
     return found
 
 
@@ -150,8 +150,11 @@ def test(file, errors, starts, count, processes):
     clean = np.mean([x[0] == "caught" and x[1] == 0 for x in found])
     how = {k: round(v / len(found), 3) for k, v in Counter(x[0] for x in found).items()}
     seconds = np.mean([x[2] for x in found if x[0] == "caught"] or [0])
+    hard, near, far = (np.array([x[i] for x in found]) for i in (3, 4, 5))
     print(
-        f"{Path(file).stem}: first try {clean:.3f}, in {seconds:.1f} s, misses {np.mean([x[1] for x in found]):.2f}, {how}"
+        f"{Path(file).stem}: first try {clean:.3f}, in {seconds:.1f} s, misses {np.mean([x[1] for x in found]):.2f}, {how}\n"
+        f"    lamp against the arm over 20 N {np.mean(hard > 20):.3f}, other arm nearer than 2 cm {np.mean(near < 0.02):.3f}, "
+        f"hand outside the checked area in the end {np.mean(far > 0.5):.3f}"
     )
 
 

@@ -1,7 +1,8 @@
 # Changing a light bulb at night, in the wind
 
 **Status: step 3 of 5. The robot maps an unknown garden, parks at each lamp and changes its bulb, all in one simulation. It
-finds, follows and grips the lamp with its lidar only. The camera that sees the socket and the bulb is still a stand-in.**
+finds the lamp with its lidar only, and a small trained network grips it. The camera
+that sees the socket and the bulb is still a stand-in.**
 
 A mobile robot with two arms finds a hanging lamp in the dark with its 3D lidar, drives there and turns on its flashlights.
 One arm holds the swinging lamp, the other one unscrews the old bulb and screws in a new one.
@@ -248,7 +249,7 @@ Three things are not good yet, the first two in garden 309:
 - **The rack matters:** a rack that only held the cap let the bulbs lean up to 13 degrees. Then the thread did not catch in 6 of 6
   jobs. A ring that carries the glass solved it.
 
-**With the lidar instead of the true place of the lamp**, on numbers that were not used before:
+**With the lidar instead of the true place of the lamp**, still gripped by fixed rules, on numbers that were not used before:
 
 | | |
 |---|---|
@@ -260,6 +261,40 @@ Three things are not good yet, the first two in garden 309:
 
 On gardens 6 to 21, the version with the true place did 11 of 16 and this one 12 of 16. So the way to the box is an older problem.
 When it happens, the robot lets go of the lamp, puts the bulb away and parks somewhere else.
+
+### A network grips the lamp
+
+In the garden, a small network now follows the swinging lamp and closes the fingers ([learn_grab](learn_grab)). Before, fixed
+rules did this, and `test_screw.py` still uses them. Everything else stays as it was: the lidar measures how the lamp hangs, and
+the planner brings the hand near it. From there, the network decides 50 times per second how the hand moves and turns.
+
+- **What it knows:** only what the robot measures, which is the lidar, the joints, the width of the fingers and the force at the
+  wrist. The true place of the lamp only gave the points while it practised.
+- **How it learned:** first it imitated the fixed rules, then it practised in a fast simulation with lidar errors like the
+  recorded ones (PPO, two rounds of 10 million steps, about 45 minutes each on a laptop without a graphics card).
+- **Way back:** if the arms come too close to each other, the left one goes back the way it came.
+
+Both in the same new gardens, twice each, with the lamp swinging in the same way at the start:
+
+| | Normal wind: rules | network | 1.5 x wind: rules | network |
+|---|---|---|---|---|
+| Caught at the first try | 60 of 88 | 55 of 88 | 18 of 56 | 25 of 56 |
+| Caught in up to 5 tries | 76 of 88 | 81 of 88 | 40 of 56 | 53 of 56 |
+| Time, with the failed ones | 14 s | 11 s | 28 s | 13 s |
+| Lamp hit the arm with more than 20 N | 5 | 4 | 17 | 3 |
+| The arms touched each other | 0 | 0 | 0 | 0 |
+
+In strong wind the network is clearly better. In normal wind the differences may be chance.
+
+A whole night with ROS and the network (garden 312): 4 of 4 bulbs in 991 s, nothing touched while driving. The lamp hit the
+forearm once, with 14 N.
+
+**Known problem, not solved yet:** after the catch, the right arm often finds no way to the box with the old bulb. In 13 gardens
+(60 to 74 without 69 and 73, where no lamp was gripped), the whole change worked 5 times with the network and 9 times with the
+rules. That may be chance, but it is not better. The network only knows this one shape of lamp.
+
+    ./run.sh bash -c 'cd lamp_changing/learn_grab && python3 practise.py test grab.npz errors.npz starts_test.npz 420'
+    ./run.sh bash -c 'cd lamp_changing/learn_grab && python3 compare.py 7200 7245 1.0 2 15 compare.json grab.npz'
 
 What is simple here:
 

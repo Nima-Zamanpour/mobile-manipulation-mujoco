@@ -82,7 +82,8 @@ def one(a):
         return []
     bump = max([v[1] for v in w.bumps.values()], default=0)
     x = dict(who=j.who, says=says or "caught", tries=j.tries, seconds=round(w.d.time - j.begin, 1), bump=int(bump))
-    x.update(force=round(float(w.left.most[0])), notes=j.notes[-4:])
+    x.update(force=round(float(w.left.most[0])), notes=j.notes[-12:])
+    x["touched"] = [(*pair, round(t - j.begin, 1), int(f)) for pair, (t, f) in w.bumps.items() if f > 5]
     os.write(j.put, json.dumps(x).encode())
     os._exit(0)
 
