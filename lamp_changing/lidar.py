@@ -11,13 +11,14 @@ from scipy.spatial import cKDTree
 LINES, STEPS, VIEW, NOISE, RANGE = 32, 1024, np.radians(22.5), 0.015, 20.0
 
 
-def scan(m, d, random):
+def scan(m, d, random, reach=RANGE):
     """One turn of the lidar, ten per second. The mast shakes a little, so every turn hits other places. The arms are in
-    the way like everything else. A lidar cannot tell what it has hit, OwnShape finds out which points are the robot"""
-    return scan_with_truth(m, d, random)[0]
+    the way like everything else. A lidar cannot tell what it has hit, OwnShape finds out which points are the robot.
+    Who only needs what is near can save time with `reach`"""
+    return scan_with_truth(m, d, random, reach)[0]
 
 
-def scan_with_truth(m, d, random):
+def scan_with_truth(m, d, random, reach=RANGE):
     """also says which points are really on the robot. Only to check OwnShape"""
     at = d.site("lidar").xpos.copy()
     frame = d.site("lidar").xmat.reshape(3, 3)
@@ -28,7 +29,7 @@ def scan_with_truth(m, d, random):
     far, hit = np.zeros(len(rays)), np.zeros(len(rays), np.int32)
     groups = np.array([1, 1, 1, 0, 0, 0], np.uint8)
     lidar = m.body("lidar").id
-    mujoco.mj_multiRay(m, d, at, rays.ravel(), groups, 1, lidar, hit, far, None, len(rays), RANGE)
+    mujoco.mj_multiRay(m, d, at, rays.ravel(), groups, 1, lidar, hit, far, None, len(rays), reach)
     robot = m.body("robot").id
     own = m.body_rootid[m.geom_bodyid[hit]] == robot
     points = at + rays * (far + random.normal(0, NOISE, len(far)))[:, None]
@@ -100,26 +101,27 @@ def find_lamp(p, own, eye, turns, size=0.20, low=1.1, high=2.3):
     if not len(c):
         return []
     tree, places = cKDTree(p), []
-    for k in np.unique(np.round(c / 0.08).astype(int), axis=0) * 0.08:
+    length = np.linalg.norm(everything, axis=1)
+    ways = everything / length[:, None]
+    middles = np.unique(np.round(c / 0.08).astype(int), axis=0) * 0.08
+    for k in middles[tree.query_ball_point(middles, size, return_length=True) >= 15]:
         near = tree.query_ball_point(k, size)
-        if len(near) < 15:
-            continue
         k = p[near].mean(0)
         near = tree.query_ball_point(k, size)
         inner, outer = (tree.query_ball_point(k, size + x, return_length=True) for x in (0.07, 0.32))
         count, around, far = len(near), outer - inner, np.linalg.norm(k - eye)
         score = min(1, count * far**2 / 900) * count / (count + 2 * around + 5)
         if score > 0.5 and np.ptp(p[near][:, :2], axis=0).max() > 0.16:
-            places.append((score * (1 - _hidden(everything, k - eye, size, turns)), *k))
+            places.append((score * (1 - _hidden(ways, length, k - eye, size, turns)), *k))
     return sorted(places, reverse=True)
 
 
-def _hidden(points, to, size, turns):
-    """How much of the ring around a place is hidden behind something nearer, from 0 to 1?"""
+def _hidden(ways, length, to, size, turns):
+    """How much of the ring around a place is hidden behind something nearer, from 0 to 1? `ways` and `length` are the
+    directions and distances of all points"""
     far, inner, outer = np.linalg.norm(to), size + 0.07, size + 0.32
-    length = np.linalg.norm(points, axis=1)
-    angle = np.linalg.norm(points / length[:, None] - to / far, axis=1)
-    hidden = ((angle > inner / far) & (angle < outer / far) & (length < far - 0.4)).sum()
+    angle = np.linalg.norm(ways[length < far - 0.4] - to / far, axis=1)
+    hidden = ((angle > inner / far) & (angle < outer / far)).sum()
     rays = turns * LINES * STEPS / (4 * np.pi * np.sin(VIEW))  # per unit of solid angle
     return min(1.0, hidden / (rays * np.pi * (outer**2 - inner**2) / far**2))
 

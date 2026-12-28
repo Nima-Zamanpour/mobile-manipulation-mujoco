@@ -38,10 +38,14 @@ class Planner:
             world.robot_at, 0.0, hook, bulb=True, pole=np.arctan2(*way[::-1]), garden=False, far=far, up=up
         )
         what = kinds(self.m)
-        self.pair, self.wanted, self.is_bulb = what["pair"], what["wanted"], what["is_bulb"]
+        self.is_bulb, belongs = what["is_bulb"], list(zip(what["pair"], what["wanted"].tolist()))
+        self.kinds, self.tables = sorted(set(belongs)), {}
+        self.kind = np.array([self.kinds.index(x) for x in belongs])  # of every geom
+        self.can_touch, self.masks = (self.m.geom_contype.copy(), self.m.geom_conaffinity.copy()), {}
         self.margin, self.ends = self.m.geom_margin.copy(), []
         self.d = mujoco.MjData(self.m)
         self.random, self.bulb_at = np.random.default_rng(0), []  # "hand" and "lamp" are possible
+        self.blocked = [0, None]  # by which swing of the lamp and which bulb
         self.at_rack = False  # may the gripper touch the rack and the box?
         self.lamp, self.hook, self.swings = np.array([0, 0, -1.0]), hook, []
         self.bulb = self.m.joint("bulb").qposadr[0]
@@ -52,17 +56,22 @@ class Planner:
         d.qpos[self.bulb :][:7] = 0
         glass = self.m.geom("bulb_glass").id
         d.geom_xpos[glass] = d.xpos[tool] + d.xmat[tool].reshape(3, 3) @ [0, 0, PADS]
-        palm = [g for g in range(self.m.ngeom) if self.pair[g] == "right_gripper_base" and self.m.geom_contype[g]]
+        palm = [g for g in range(self.m.ngeom) if belongs[g][0] == "right_gripper_base" and self.m.geom_contype[g]]
         self.gap = min(mujoco.mj_geomDistance(self.m, d, glass, g, 0.1, None) for g in palm)
 
     def free(self, side, angles, near_lamp=False):
         """does nothing touch the arm? With near_lamp, the gripper may touch the lamp.
 
         With `bulb_at` both in the hand and in the lamp, the way must be free with an empty hand and on the way back"""
-        return all(self._free(side, angles, near_lamp, bulb) for bulb in self.bulb_at or [None])
+        for bulb in sorted(self.bulb_at or [None], key=lambda x: x != self.blocked[1]):  # what was in the way last
+            if not self._free(side, angles, near_lamp, bulb):  # time often is again, so it asks for that first
+                self.blocked[1] = bulb
+                return False
+        return True
 
     def _free(self, side, angles, near_lamp, bulb):
         w, d = self.w, self.d
+        self._only(side, bulb == "hand" and side == "right_")
         at_end = not self.ends or any(abs(angles - e).max() < 0.15 for e in self.ends)
         at_end &= not (near_lamp and side == "left_")  # a swinging lamp needs more space beside the forearm
         self.m.geom_margin[:] = self.margin + CLEAR[0 if at_end else 1] / 2  # both geoms have a margin
@@ -84,25 +93,68 @@ class Planner:
             mujoco.mj_kinematics(self.m, d)
         mujoco.mj_comPos(self.m, d)
         mujoco.mj_collision(self.m, d)
-        for c in d.contact[: d.ncon]:
-            a, b = self.pair[c.geom1], self.pair[c.geom2]
-            if bulb == "lamp":  # there it counts as a part of the lamp
-                a, b = ("lamp" if x in ("bulb", "socket") else x for x in (a, b))
-            elif bulb and "bulb" in (a, b):  # it counts as a part of the right arm, but may touch the fingers
-                if "socket" in (a, b) or self.wanted[c.geom1] and self.wanted[c.geom2]:
-                    continue  # it belongs there
-                a, b = ("right_gripper_bulb" if x == "bulb" else x for x in (a, b))
-            mine = a.startswith(side), b.startswith(side)
-            tools = "gripper" in a and "gripper" in b and all(mine)
-            tools |= near_lamp and "lamp" in (a, b) and ("gripper" in a or "gripper" in b)
-            tools |= self.at_rack and ("gripper" in a or "gripper" in b) and ("rack" in (a, b) or "box" in (a, b))
-            if any(mine) and not tools:
-                return False
-        return True
+        return not self._touches(self._forbidden, side, near_lamp, bulb, self.at_rack)
+
+    def _only(self, side, with_bulb):
+        """Leaves out what cannot be in the way of this arm, which saves most of the time: contacts without the arm, and
+        those inside its own gripper. `with_bulb`: the bulb belongs to the gripper"""
+        if (side, with_bulb) not in self.masks:
+            names = [self.kinds[k][0] for k in self.kind]
+            grip = np.array([n.startswith(side + "gripper") or with_bulb and n == "bulb" for n in names])
+            part = np.where(
+                grip, 1, np.where([n.startswith(side) for n in names], 0, 2)
+            )  # arm, gripper or something else
+            matters = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 0]])
+            can, may = np.zeros((2, len(names)), np.int32)
+            for bit in range(
+                3
+            ):  # the model uses three bits for what can touch what. Here, each part gets its own three
+                for k in range(3):
+                    can |= (self.can_touch[0] >> bit & 1) * (part == k) << 3 * bit + k
+                    may |= (self.can_touch[1] >> bit & 1) * matters[part, k] << 3 * bit + k
+            bodies = np.zeros((2, self.m.nbody), np.int32)
+            np.bitwise_or.at(bodies[0], self.m.geom_bodyid, can)
+            np.bitwise_or.at(bodies[1], self.m.geom_bodyid, may)
+            self.masks[side, with_bulb] = can, may, *bodies
+        m = self.m
+        m.geom_contype[:], m.geom_conaffinity[:], m.body_contype[:], m.body_conaffinity[:] = self.masks[side, with_bulb]
+
+    def _touches(self, rule, *case):
+        """is there a contact now that the rule forbids? Its answers for all pairs of names are kept in a table"""
+        if (rule, case) not in self.tables:
+            kinds = range(len(self.kinds))
+            self.tables[rule, case] = np.array(
+                [[rule(*self.kinds[a], *self.kinds[b], *case) for b in kinds] for a in kinds]
+            )
+        a, b = self.kind[self.d.contact.geom].reshape(-1, 2).T
+        return self.tables[rule, case][a, b].any()
+
+    @staticmethod
+    def _forbidden(a, wanted_a, b, wanted_b, side, near_lamp, bulb, at_rack):
+        """must a way of the arm not have this contact?"""
+        if bulb == "lamp":  # there it counts as a part of the lamp
+            a, b = ("lamp" if x in ("bulb", "socket") else x for x in (a, b))
+        elif bulb and "bulb" in (a, b):  # it counts as a part of the right arm, but may touch the fingers
+            if "socket" in (a, b) or wanted_a and wanted_b:
+                return False  # it belongs there
+            a, b = ("right_gripper_bulb" if x == "bulb" else x for x in (a, b))
+        mine = a.startswith(side), b.startswith(side)
+        tools = "gripper" in a and "gripper" in b and all(mine)
+        tools |= near_lamp and "lamp" in (a, b) and ("gripper" in a or "gripper" in b)
+        tools |= at_rack and ("gripper" in a or "gripper" in b) and ("rack" in (a, b) or "box" in (a, b))
+        return any(mine) and not tools
+
+    @staticmethod
+    def _too_near(a, _, b, __, side):
+        """does the arm touch the robot itself or the other arm?"""
+        mine = [n.startswith(side) for n in (a, b)]
+        lamp = {"lamp", "socket", "bulb"} & {a, b}
+        return any(mine) and not lamp and not all(side + "gripper" in n for n in (a, b))
 
     def apart(self, side, angles, room=0.01):
         """is the arm away from the robot itself and the other arm? Fast enough to ask while it moves"""
         w, d = self.w, self.d
+        self._only(side, False)
         self.m.geom_margin[:] = self.margin + room / 2
         d.qpos[:] = w.d.qpos
         d.qpos[w.arms[side].qpos] = angles
@@ -110,16 +162,7 @@ class Planner:
         mujoco.mj_kinematics(self.m, d)
         mujoco.mj_comPos(self.m, d)
         mujoco.mj_collision(self.m, d)
-        for c in d.contact[: d.ncon]:
-            names = self.pair[c.geom1], self.pair[c.geom2]
-            mine = [n.startswith(side) for n in names]
-            if (
-                any(mine)
-                and not {"lamp", "socket", "bulb"} & set(names)
-                and not all(side + "gripper" in n for n in names)
-            ):
-                return False
-        return True
+        return not self._touches(self._too_near, side)
 
     def way_is_free(self, side, start, goal):
         """first a few places, then every 0.015 rad (at most 1.5 cm at the hand), so that nothing thin is missed"""
@@ -134,9 +177,10 @@ class Planner:
         """is it free wherever the lamp swings to? `swings` are places of its neck"""
         now = self.lamp, self.m.body("lamp").pos.copy()
         try:
-            for neck in self.swings:
-                self.put_lamp(neck)
+            for i in sorted(range(len(self.swings)), key=lambda i: i != self.blocked[0]):
+                self.put_lamp(self.swings[i])
                 if not self.free(side, angles):
+                    self.blocked[0] = i
                     return False
         finally:
             self.lamp, self.m.body("lamp").pos[:] = now

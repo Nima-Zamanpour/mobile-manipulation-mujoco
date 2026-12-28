@@ -16,14 +16,16 @@ def kinds(m, prefix=""):
     bulb = np.array([n == "bulb" for n in names])
     hand = np.array([n.startswith("right_gripper") or n in ("socket", "rack", "box") for n in names])
     shade = np.array([m.geom(g).name.removeprefix(prefix).startswith("shade") for g in range(m.ngeom)])
+    arm = np.array([n.startswith(("left_", "right_")) and "gripper" not in n for n in names])
+    tool, wanted = np.array(["gripper" in n for n in names]), np.array([n in ("bulb", "lamp") for n in names]) & ~shade
+    side = np.unique([n.split("_")[0] for n in names], return_inverse=True)[1]
+    bad = arm[:, None] | bulb[:, None] & ~(bulb | hand) | tool[:, None] & ~wanted & (side[:, None] != side)
     return dict(
         pair=names,
-        is_arm=np.array([n.startswith(("left_", "right_")) and "gripper" not in n for n in names]),
-        is_tool=np.array(["gripper" in n for n in names]),
         is_glass=np.array([m.geom(g).name == "bulb_glass" for g in range(m.ngeom)]),
         is_bulb=bulb,
-        goes_with_bulb=bulb | hand,
-        wanted=np.array([n in ("bulb", "lamp") for n in names]) & ~shade,
+        wanted=wanted,
+        bad=bad | bad.T,  # for each pair of geoms: they should not touch
     )
 
 
@@ -66,7 +68,7 @@ class Lidar:
             return
         self.next = t + self.EVERY - STEP / 2
         eye = w.d.site("lidar").xpos
-        p = w.to_robot(scan(w.true_m, w.true_d, self.random)) - eye
+        p = w.to_robot(scan(w.true_m, w.true_d, self.random, self.NEAR + 0.2)) - eye
         p = p[np.linalg.norm(p, axis=1) < self.NEAR]
         p = p[~self.shape.covers(p, self.shape.measure(w.m, w.d))]
         self.waiting.append((t, p + np.cross(self.crooked, p) + eye))
@@ -175,22 +177,19 @@ class World:
 
     def _watch(self):
         """notes every unwanted touch and the hardest squeeze of the glass"""
-        d, f, t = self.true_d, np.zeros(6), self.true
-        for i in range(d.ncon):
-            a, b = d.contact[i].geom1, d.contact[i].geom2
-            bad = t["is_arm"][a] or t["is_arm"][b]
-            bad |= t["is_bulb"][a] and not t["goes_with_bulb"][b] or t["is_bulb"][b] and not t["goes_with_bulb"][a]
-            for x, y in ((a, b), (b, a)):
-                bad |= (
-                    t["is_tool"][x] and not t["wanted"][y] and t["pair"][x].split("_")[0] != t["pair"][y].split("_")[0]
-                )
-            if bad and d.contact[i].dist < 0:  # note when it began and the largest force in N
-                mujoco.mj_contactForce(self.true_m, d, i, f)
-                bump = self.bumps.setdefault(tuple(sorted((t["pair"][a], t["pair"][b]))), [round(d.time, 1), 0])
-                bump[1] = max(bump[1], round(f[0]))
-            if t["is_glass"][a] or t["is_glass"][b]:
-                mujoco.mj_contactForce(self.true_m, d, i, f)
-                self.hardest = max(self.hardest, f[0])
+        d, t = self.true_d, self.true
+        pairs = d.contact.geom
+        bad, glass = t["bad"][pairs[:, 0], pairs[:, 1]], t["is_glass"][pairs].any(1)
+        if not (bad | glass).any():
+            return
+        f = np.zeros(6)
+        for i in np.flatnonzero(bad & (d.contact.dist < 0)):  # note when it began and the largest force in N
+            mujoco.mj_contactForce(self.true_m, d, i, f)
+            bump = self.bumps.setdefault(tuple(sorted(t["pair"][g] for g in pairs[i])), [round(d.time, 1), 0])
+            bump[1] = max(bump[1], round(f[0]))
+        for i in np.flatnonzero(glass):
+            mujoco.mj_contactForce(self.true_m, d, i, f)
+            self.hardest = max(self.hardest, f[0])
 
     # Setting up and checking. The robot does not get to know these
 
