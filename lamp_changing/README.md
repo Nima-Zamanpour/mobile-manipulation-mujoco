@@ -89,6 +89,14 @@ Not shown yet:
 - All lidar tests are in the same garden.
 - In the gripper camera, the bulb hides a part of the socket. The camera may have to move, or the other arm looks too.
 
+## Drive it by hand
+
+    ./run.sh drive        # or with another garden: ./run.sh drive 2
+
+It prints the address of a page that shows the garden and the pictures of both gripper cameras. From there, you drive the
+platform, move, turn and close each hand, and switch the flashlights, the garden lamps and daylight. No ROS and no skills are
+involved. The bulbs cannot be unscrewed in this mode. The tests are in `test_drive.py`.
+
 ## Goals
 
 The project is finished when all of this is measured on new places that were never used for development:
