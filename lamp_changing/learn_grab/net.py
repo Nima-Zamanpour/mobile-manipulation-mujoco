@@ -63,7 +63,8 @@ class Policy:
         self.middle, self.size, self.net = middle, size, net
 
     def scale(self, x):
-        return np.clip((x - self.middle) / self.size, -5, 5).astype(np.float32)
+        """a network without the camera only gets the first inputs"""
+        return np.clip((x[..., : len(self.middle)] - self.middle) / self.size, -5, 5).astype(np.float32)
 
     def __call__(self, x):
         return self.net(self.scale(x))

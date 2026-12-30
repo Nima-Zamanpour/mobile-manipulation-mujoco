@@ -3,8 +3,11 @@ the robot standing still. The physics is the same as in the garden.
 
 The lidar is not simulated ray by ray. Whether it sees the lamp is calculated with a few rays, and its errors are drawn as they
 were measured in the garden (errors.npz). So the network gets a lamp position that is as wrong, late and incomplete as the real one.
-The true position only goes into the reward."""
+The same goes for the camera of the hand: camera.npz tells how wrong learn_see is about the neck in drawn pictures.
+The true position only goes into the reward, and to a teacher: a network that shows the other one how to move, but is never on the
+robot."""
 
+import math
 import sys
 import warnings
 from pathlib import Path
@@ -17,12 +20,25 @@ from bulb import DEPTH, add_bulb  # noqa: E402
 from husky import STOWED, add_robot, tune_motors  # noqa: E402
 from robot import STEP  # noqa: E402
 from scene import add_lamp, add_pole, empty  # noqa: E402
-from sense import CLOSING, EVERY, FAST, TURNING, Sense, beyond, joint_speed  # noqa: E402
+from sense import (  # noqa: E402
+    CLOSING,
+    DEVELOP,
+    EVERY,
+    FAST,
+    PICTURE,
+    TURNING,
+    Sense,
+    beyond,
+    from_camera,
+    joint_speed,
+)
 from skills import HELD, TOUCH  # noqa: E402
 
 DOWN = 0.86  # m below the true hook the pads should hold the lamp
 PATIENCE = 12.0  # s, as for the current grab
 LATE, BETWEEN = 0.04, 0.05  # s, of the lidar
+VIEW = np.tan(np.radians(21)) * np.array([4 / 3, 1])  # how far a picture reaches to the side and up, for 1 m ahead
+ALONG = np.linspace(-0.035, 0.055, 7)  # m, points on the neck, from the place where the fingers should hold it
 ROOM = 0.05  # m, the left arm should stay so far away from the rest of the robot
 
 
@@ -63,11 +79,13 @@ def _rays():
 
 
 class Fast:
-    """One arm that practises. `starts` and `errors` are the files that starts.py and errors.py make"""
+    """One arm that practises. `starts` and `errors` are the files that starts.py and errors.py make. Beside `errors` is
+    camera.npz from learn_see/camera_errors.py. For the `teacher`, reset and step return what it gets"""
 
-    def __init__(self, seed, starts, errors):
-        self.random = np.random.default_rng(seed)
+    def __init__(self, seed, starts, errors, teacher=False):
+        self.random, self.teacher = np.random.default_rng(seed), teacher
         self.starts, self.errors = dict(np.load(starts)), dict(np.load(errors))
+        self.sight = dict(np.load(Path(errors).with_name("camera.npz")))
         self.m, self.names = model()
         m = self.m
         self.d, self.plan, self.rays = mujoco.MjData(m), mujoco.MjData(m), _rays()
@@ -79,7 +97,7 @@ class Fast:
         self.driver = m.joint("left_gripper_right_driver_joint").qposadr[0]
         self.swing = m.joint("swing").qposadr[0], m.joint("swing").dofadr[0]
         self.grip, self.lamp, self.pole = m.site("left_grip").id, m.body("lamp").id, m.body("pole_body").id
-        self.eye, self.robot = m.site("lidar").id, m.body("robot").id
+        self.eye, self.robot, self.lens = m.site("lidar").id, m.body("robot").id, m.camera("left_camera").id
         self.sensor = np.concatenate([np.arange(3) + m.sensor("left_" + k).adr[0] for k in ("force", "torque")])
         names = [m.body(b).name for b in m.geom_bodyid]
         self.is_lamp = np.array([n in ("lamp", "socket", "old_bulb") for n in names])
@@ -109,6 +127,10 @@ class Fast:
         self.hardest, self.nearest, self.twist, self.far = 0.0, ROOM, 0.0, 0.0  # only for the statistics
         self.finger, self.closed_for, self.hits, self.steps, self.missed = 0.0, 0.0, 0, 0, 0
         self.next, self.told, self.pushed = 0.0, False, False
+        c = self.sight  # what stays the same for this lamp, and what changes from picture to picture
+        self.lamp_off, self.lamp_sure = c["stays"] * r.normal(size=5), c["lamp"] * r.normal(size=5)
+        self.worse = r.uniform(1, 1.6)  # in the garden, the camera was sometimes more wrong than in the measurement
+        self.flow, self.shoot, self.film = r.normal(size=5), 0.0, []
         self.sense = Sense(
             s["hook"][i],
             float(s["below"][i]),
@@ -119,11 +141,16 @@ class Fast:
             s["wide"][i],
             0.0,
         )
+        s = self.sense  # the teacher gets the same numbers, but from a lidar without errors that is never late
+        self.exact = Sense(self.hook, DOWN, s.rest, s.home, s.turn, s.away, s.wide, 0.0)
+        self.true_times, self.true_slopes = [], []
         self.start = 1e9
         self._pose()
         for _ in range(25):  # it has watched the lamp before
             self._run(np.zeros(6), 0.0)
-        self.start = self.sense.start = d.time
+        self.start = self.sense.start = self.exact.start = d.time
+        if r.random() < 0.5:  # the camera has only just begun
+            self.film, self.sense.shots, self.sense.sight = [], [], None
         self.worth, self.last = self._worth(), np.zeros(7)
         return self._look()
 
@@ -171,9 +198,16 @@ class Fast:
             if d.time > self.next - STEP / 2:
                 self.next = d.time + BETWEEN
                 self._lidar()
+            if d.time > self.shoot - STEP / 2:
+                self.shoot = d.time + PICTURE
+                self.film.append((d.time, *self._picture()))
+        while self.film and self.film[0][0] <= d.time - DEVELOP + 1e-6:
+            self.sense.shot(*self.film.pop(0))
         while self.waiting and self.waiting[0][0] <= d.time - LATE + 1e-6:
             t, slope = self.waiting.pop(0)
             self.times.append(t), self.slopes.append(slope)
+        down = self._neck()[1]
+        self.true_times.append(d.time), self.true_slopes.append(-down[:2] / down[2])
         return bad, room
 
     def _neck(self):
@@ -202,14 +236,41 @@ class Fast:
         way = self._neck()[0] + self.bias + self.shift - self.sense.hook
         self.waiting.append((self.d.time, -way[:2] / way[2]))
 
-    def _look(self):
-        d, s = self.d, self.sense
-        s.lamp(self.times, self.slopes)
-        self._pose()
-        width = d.qpos[self.driver]
-        return s.look(
-            d.time, self.place, self.frame, self.angles, d.qpos[self.q], d.qvel[self.v], width, self.finger, self.felt
+    def _picture(self):
+        """what the network of the camera would say now"""
+        d, r, c = self.d, self.random, self.sight
+        self.flow = c["keeps"] * self.flow + np.sqrt(1 - c["keeps"] ** 2) * r.normal(size=5)
+        neck, down = self._neck()
+        eye, turn = d.cam_xpos[self.lens].copy(), d.cam_xmat[self.lens].reshape(3, 3) * [1, -1, -1]
+        far, neck, down = np.linalg.norm(neck - d.site_xpos[self.grip]), (neck - eye) @ turn, down @ turn
+        x = neck + ALONG[:, None] * down
+        outside = (np.abs(x[:, :2]) - VIEW * np.maximum(x[:, 2:], 0.05)).max(1)
+        part = np.mean((x[:, 2] > 0.05) & (outside < 0))
+        if neck[2] < 0.05 or outside.min() > 0.015 or r.random() > np.interp(part, c["parts"], c["chance"]):
+            return (False,)
+        sure = c["sure"][int(part > 0.99)]
+        sure = (
+            np.array([np.interp(far, c["far"], x) for x in sure.T]) + self.lamp_sure + c["flicker"] * r.normal(size=5)
         )
+        like = np.array([0.5 + 0.5 * math.erf(x / math.sqrt(2)) for x in self.flow])
+        wave = [np.interp(x, np.linspace(0.005, 0.995, 41), s) for x, s in zip(like, c["shape"])]
+        wrong = self.worse * (self.lamp_off + c["vary"] * wave) * np.exp(sure)
+        true = np.array([neck[0] / neck[2], neck[1] / neck[2], np.log(neck[2] / 0.2), down[0], down[2]])
+        return True, *from_camera(true + wrong, sure, eye, turn)
+
+    def _look(self):
+        self.sense.lamp(self.times, self.slopes)
+        self._pose()
+        return self.told_teacher() if self.teacher else self._seen_by(self.sense)
+
+    def _seen_by(self, sense):
+        d = self.d
+        q, v, width = d.qpos[self.q], d.qvel[self.v], d.qpos[self.driver]
+        return sense.look(d.time, self.place, self.frame, self.angles, q, v, width, self.finger, self.felt)
+
+    def told_teacher(self):
+        self.exact.lamp(self.true_times, self.true_slopes)
+        return self._seen_by(self.exact)
 
     def _worth(self):
         """how good the true situation is, only for the reward"""

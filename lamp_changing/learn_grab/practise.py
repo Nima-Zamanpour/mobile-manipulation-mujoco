@@ -1,6 +1,9 @@
 """The network practises in the fast simulation and gets better by itself (PPO).
 practise.py START ERRORS STARTS OUT MILLION_STEPS [PROCESSES]        START is the network that imitates the current grab
-practise.py test NETWORK|current ERRORS STARTS COUNT [PROCESSES]     how often does it catch the lamp in the fast simulation?"""
+                                                                     or one that has practised before, also without the camera
+practise.py test NETWORK|current ERRORS STARTS COUNT [PROCESSES]     how often does it catch the lamp in the fast simulation?
+
+With "teacher" at the end, the network gets the true place of the lamp. It never goes on the robot, taught.py learns from it."""
 
 import sys
 import time
@@ -11,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from fast import Expert, Fast
 from net import Net, Policy, adam
+from sense import APART, CAMERA, LIDAR, SHOTS
 
 STEPS = 1024  # of every process between two improvements
 LATER, SMOOTH = 0.995, 0.95  # how much later rewards count, and lambda of the advantage
@@ -19,13 +23,32 @@ SPREAD = np.log([0.12] * 3 + [0.10] * 3 + [0.35])  # of the tried actions at the
 COPY = 0.1  # how much it has to stay like the current grab at the start. This fades away
 
 
-def work(pipe, seed, errors, starts):
+def with_camera(policy):
+    """Gives a network that only knows the lidar the inputs of the camera. At first it acts as if the lidar had measured the
+    neck where the camera sees it. What it really makes of the two, it learns by practising"""
+    old, size = (
+        policy.net.p[0],
+        np.r_[policy.size, [0.5, 0.3, 0.5, 0.5, 0.5] * SHOTS, [0.08] * 3, [0.1] * 3, 0.3, [1.0] * 3],
+    )
+    new, place, way = np.zeros((CAMERA, old.shape[1]), np.float32), APART - LIDAR, APART - LIDAR + 3
+    for k in [*range(0, 9, 3), *range(15, 33, 3)]:  # inputs with a place of the neck, see Sense.look
+        new[place : place + 3] += old[k : k + 3] * (size[APART : APART + 3] / size[k : k + 3])[:, None]
+    new[way : way + 3] = old[12:15] * (size[APART + 3 : APART + 6] / size[12:15])[:, None]
+    policy.net.p[0] = np.concatenate([old, new])
+    return Policy(np.r_[policy.middle, np.zeros(CAMERA)], size, policy.net)
+
+
+def work(pipe, seed, errors, starts, teacher):
     """one process: tries the actions of the network and tells what happened"""
-    env, r = Fast(seed, starts, errors), np.random.default_rng(seed + 1000)
+    env, r = Fast(seed, starts, errors, teacher), np.random.default_rng(seed + 1000)
     see, ends, total, begun = env.reset(), [], 0.0, 0
     while True:
         policy, spread = pipe.recv()
-        x, a, noise = np.empty((STEPS + 1, len(see)), np.float32), np.empty((STEPS, 7), np.float32), np.exp(spread)
+        x, a, noise = (
+            np.empty((STEPS + 1, len(policy.middle)), np.float32),
+            np.empty((STEPS, 7), np.float32),
+            np.exp(spread),
+        )
         reward, over = np.empty(STEPS, np.float32), np.zeros(STEPS, bool)
         for k in range(STEPS):
             x[k] = policy.scale(see)
@@ -41,9 +64,12 @@ def work(pipe, seed, errors, starts):
         ends = []
 
 
-def practise(first, errors, starts, out, steps, processes):
+def practise(first, errors, starts, out, steps, processes, teacher=False):
     r, old = np.random.default_rng(0), np.load(first)
     policy, copied = Policy.load(first), "examples_x" in old.files  # otherwise it goes on from earlier practice
+    if len(policy.middle) == LIDAR and not teacher:
+        policy = with_camera(policy)
+        policy.save(out.replace(".npz", "_first.npz"))
     spread = (SPREAD if copied else old["spread"]).astype(np.float32)
     value = Net(policy.net.p[0].shape[0], 1, r, 1.0)
     if copied:
@@ -51,7 +77,7 @@ def practise(first, errors, starts, out, steps, processes):
     pipes = []
     for i in range(processes):
         a, b = Pipe()
-        Process(target=work, args=(b, i, errors, starts), daemon=True).start()
+        Process(target=work, args=(b, i, errors, starts, teacher), daemon=True).start()
         pipes.append(a)
     rate, done, best, k, begin, recent, moments, log = 1e-4, 0, -99, 0, time.time(), [], None, open(out + ".log", "w")
     while done < steps:
@@ -132,8 +158,8 @@ def adam_one(x, grads, moments, rate):
 
 def try_out(a):
     """catches the lamp from some of the places, without trying anything new"""
-    file, errors, starts, count, i, processes = a
-    e, found = Fast(77 + i, starts, errors), []
+    file, errors, starts, count, i, processes, teacher = a
+    e, found = Fast(77 + i, starts, errors, teacher), []
     policy = None if file == "current" else Policy.load(file)
     for k in range(i, count, processes):
         see, end, act = e.reset(k % len(e.starts["q"])), None, Expert()
@@ -143,9 +169,9 @@ def try_out(a):
     return found
 
 
-def test(file, errors, starts, count, processes):
+def test(file, errors, starts, count, processes, teacher=False):
     with Pool(processes) as p:
-        jobs = [(file, errors, starts, count, i, processes) for i in range(processes)]
+        jobs = [(file, errors, starts, count, i, processes, teacher) for i in range(processes)]
         found = [x for y in p.map(try_out, jobs) for x in y]
     clean = np.mean([x[0] == "caught" and x[1] == 0 for x in found])
     how = {k: round(v / len(found), 3) for k, v in Counter(x[0] for x in found).items()}
@@ -159,8 +185,8 @@ def test(file, errors, starts, count, processes):
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
+    a, teacher = [x for x in sys.argv[1:] if x != "teacher"], sys.argv[-1] == "teacher"
     if a[0] == "test":
-        test(a[1], a[2], a[3], int(a[4]), int(a[5]) if len(a) > 5 else 14)
+        test(a[1], a[2], a[3], int(a[4]), int(a[5]) if len(a) > 5 else 14, teacher)
     else:
-        practise(*a[:4], float(a[4]) * 1e6, int(a[5]) if len(a) > 5 else 14)
+        practise(*a[:4], float(a[4]) * 1e6, int(a[5]) if len(a) > 5 else 14, teacher)

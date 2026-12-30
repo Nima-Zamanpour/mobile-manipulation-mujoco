@@ -1,6 +1,10 @@
 """What the network gets to know and what it decides, 50 times per second. The training, the recordings and the real grab all use this, so the numbers
-always mean the same. All of it comes from the sensors of the robot: the lidar (LampWatch), the encoders, the width of the
-gripper and the force sensor. Directions are those of the gripper: x is how the fingers close, z is ahead."""
+always mean the same. All of it comes from the sensors of the robot: the lidar (LampWatch), the camera of the hand (learn_see),
+the encoders, the width of the gripper and the force sensor. Directions are those of the gripper: x is how the fingers close,
+z is ahead.
+
+The camera and the lidar are not mixed here. The network gets both, how old they are and how sure the camera is, and learns
+itself what to do with them."""
 
 import numpy as np
 
@@ -11,6 +15,12 @@ FAR = 0.6  # s, no prediction goes further than this after the last turn
 EVERY = 5  # STEPs for each decision of the network, 20 ms
 FAST, TURNING = 0.6, 1.5  # m/s and rad/s, the fastest the network can move the hand
 CLOSING = 255 * 1.6 / 0.35  # how fast the command of the fingers changes, per s
+SHOTS = 3  # of the camera, that the network sees directly
+PICTURE, DEVELOP = 0.04, 0.06  # s, between two pictures, and until the robot knows what is in one
+OLD = 0.4  # s, after this the last sight of the neck does not count any more
+LIDAR = 80  # inputs without the camera. Then come the shots, and how far the camera and the lidar are apart
+APART = LIDAR + 5 * SHOTS
+CAMERA = 5 * SHOTS + 10
 
 
 class Sense:
@@ -18,7 +28,31 @@ class Sense:
         self.hook, self.below, self.rest, self.home, self.turn = hook, below, rest, home, turn
         self.away, self.wide, self.start = away, wide, start
         self.w = np.sqrt(9.81 / (below + 0.03))
-        self.known = 0
+        self.known, self.shots, self.sight = 0, [], None
+
+    def shot(self, time, seen, neck=None, down=None, unsure=None):
+        """What the camera saw at this time: where the neck is, how the lamp hangs, and how far off this may be (m, to the
+        side, up and ahead of the camera)"""
+        self.shots = [*self.shots[1 - SHOTS :], (time, seen, neck)]
+        if seen:
+            self.sight = time, neck, down, np.log(unsure / 0.005)
+
+    def camera(self, now, place, to):
+        out = np.zeros(CAMERA)
+        for k, (time, seen, neck) in enumerate(reversed(self.shots)):
+            out[5 * k : 5 * k + 2] = seen, np.clip(5 * (now - time), 0, 5)
+            if seen:
+                out[5 * k + 2 : 5 * k + 5] = np.clip(5 * (to @ (neck - place)), -4, 4)
+        if self.sight and now - self.sight[0] < OLD:
+            time, neck, down, unsure = self.sight
+            lidar = self.at(time)
+            out[5 * SHOTS :] = np.r_[
+                np.clip(5 * (to @ (neck - lidar[0])), -2, 2),
+                np.clip(to @ (down - lidar[2]), -1, 1),
+                5 * (now - time),
+                np.clip(unsure, -4, 4),
+            ]
+        return out
 
     def lamp(self, times, slopes):
         """the lamp in all turns of the lidar until now. A pendulum curve through them gives the prediction"""
@@ -73,8 +107,18 @@ class Sense:
                 [2 * width, finger / 255],
                 np.clip(felt * [0.05, 0.05, 0.05, 0.3, 0.3, 0.3], -4, 4),
                 [(now - self.start) / 12],
+                self.camera(now, place, to),
             ]
         ).astype(np.float32)
+
+
+def from_camera(says, unsure, eye, turn):
+    """what the network of the camera says (goals() in learn_see/train.py), as the arguments of Sense.shot. `eye` and `turn` are
+    the place of the camera and its directions right, down and ahead when it took the picture"""
+    ahead = 0.2 * np.exp(says[2])
+    neck, side = np.array([says[0] * ahead, says[1] * ahead, ahead]), says[3:5]
+    down = np.array([side[0], np.sqrt(max(0.01, 1 - side @ side)), side[1]])
+    return eye + turn @ neck, turn @ down, ahead * np.exp(unsure[:3])
 
 
 def beyond(place, home, turn, wide):

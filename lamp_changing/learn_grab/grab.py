@@ -15,6 +15,7 @@ from skills import HELD, TOUCH, _both  # noqa: E402
 
 class LearnedChange(Change):
     policy = Policy.load(Path(__file__).resolve().parent / "grab.npz")
+    camera = None  # of the hand, see learn_see/hand_camera.py. Without it, the network only gets the lidar
     trail: tuple = (None, [])  # where the arm waited, and all its angles since then, every 20 ms
 
     def _way_back(self, arm, until):
@@ -42,6 +43,10 @@ class LearnedChange(Change):
         k, hits, closed, before, self.beside = 0, 0, 0.0, arm.angles.copy(), 0.0
         while w.d.time - start < patience:
             self._look()
+            if self.camera:
+                self.camera.look()
+                for shot in self.camera.new():
+                    sense.shot(*shot)
             place, frame, jac = arm.pose()
             if k % EVERY == 0:  # the network decides every 20 ms
                 sense.known = -1  # the lists only grow, but they are also cut

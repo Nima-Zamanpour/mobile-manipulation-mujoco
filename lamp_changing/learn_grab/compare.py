@@ -1,6 +1,8 @@
 """The current grab and the network catch the same lamp in the same gardens, with the full lidar and without anything from the
 simulator. Up to the place in front of the lamp both runs are the same one, there it splits.
-compare.py FIRST LAST WIND REPEATS PROCESSES OUT NETWORK [NETWORK ...]"""
+compare.py FIRST LAST WIND REPEATS PROCESSES OUT NETWORK [NETWORK ...]
+
+A network that also knows the camera gets drawn pictures, which takes much longer."""
 
 import json
 import os
@@ -13,6 +15,7 @@ import numpy as np
 from grab import LearnedChange
 from net import Policy
 from record import parked
+from sense import LIDAR
 
 REPEATS = 1
 
@@ -43,6 +46,11 @@ class Split(LearnedChange):
                     self.w.left.most[:], self.w.bumps = 0, {}
                     if way != "current":
                         self.policy = Policy.load(way)
+                        if len(self.policy.middle) > LIDAR:
+                            sys.path.append(str(Path(__file__).resolve().parent.parent / "learn_see"))
+                            from hand_camera import HandCamera  # it needs PyTorch, the others do not
+
+                            self.camera = HandCamera(self.w, self.seed)
                     return
                 os.close(put)
                 with os.fdopen(get) as f:

@@ -296,6 +296,47 @@ rules. That may be chance, but it is not better. The network only knows this one
     ./run.sh bash -c 'cd lamp_changing/learn_grab && python3 practise.py test grab.npz errors.npz starts_test.npz 420'
     ./run.sh bash -c 'cd lamp_changing/learn_grab && python3 compare.py 7200 7245 1.0 2 15 compare.json grab.npz'
 
+### The left camera finds the lamp too (not on the robot yet)
+
+A second network looks at the pictures of the left gripper camera and says where the neck of the lamp is, how the lamp hangs and
+how sure it is ([learn_see](learn_see)). It learned from 48,000 drawn pictures with about 2,700 different lamps, in 26 minutes on
+the graphics card of a free Colab ([colab.ipynb](learn_see/colab.ipynb)). In gardens that it did not learn from:
+
+| Hand to neck | Camera is off by | Lidar is off by |
+|---|---|---|
+| 0 to 5 cm | 2.6 mm | 12.5 mm |
+| 5 to 10 cm | 7.2 mm | 12.0 mm |
+| 10 to 20 cm | 9.0 mm | 12.7 mm |
+| 20 to 60 cm | 11.8 mm | 15.0 mm |
+
+With a kind of shade that it had never seen, it is almost as good (2.9 mm at 0 to 5 cm). It has only seen drawn pictures so far,
+no real ones.
+
+The network for the grab can get both, the camera and the lidar. Nothing mixes them before, it learns itself what to do with them:
+
+1. **Only practice** was not enough. In 106 new gardens with drawn pictures, it caught 66 lamps at the first try and 100 in the
+   end. With the lidar alone it was 67 and 97.
+2. **A teacher** then practised with the true place of the lamp. It is only for training and never on the robot. The network
+   learned to do the same with the camera and the lidar ([taught.py](learn_grab/taught.py)).
+
+In the fast simulation, 840 grabs each:
+
+| | Lidar, on the robot now | Camera and lidar, taught | Teacher |
+|---|---|---|---|
+| Caught at the first try | 65% | 85% | 91% |
+| Caught in the end | 80% | 93% | 95% |
+| Time | 3.4 s | 2.0 s | 1.6 s |
+
+**Still to do:** the taught network (`grab_camera.npz`) was not tested in the garden with drawn pictures yet, so the robot still
+uses `grab.npz`. It is also not known how much of the gain comes from the camera and how much from the teacher. For this, `taught.py`
+can teach a network with the lidar only.
+
+    ./run.sh bash -c 'cd lamp_changing/learn_grab && python3 practise.py test grab_camera.npz errors.npz starts_test.npz 840'
+
+The garden test needs PyTorch, which is not in the image:
+
+    python3 compare.py 7350 7410 1.0 1 6 compare.json grab.npz grab_camera.npz
+
 What is simple here:
 
 - While the arms plan a way (up to about a minute of computing), the simulated time stands still.
