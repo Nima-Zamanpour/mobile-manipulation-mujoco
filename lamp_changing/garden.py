@@ -98,6 +98,8 @@ def build_garden(seed, lamps=4, night=True):
         add_pole(w, hook, poles[-1], f"pole_{k}")
         add_lamp(s, hook, f"{k}_")
         show_bulb(s.body(f"{k}_socket"), f"{k}_shown", [0, 0, DEPTH])
+        if k == 0:
+            s.add_material(name="glowing", emission=1.0)  # for the glass of a bulb that is on
         glow = dict(pos=[0, 0, -SOCKET - 0.12], dir=[0, 0, -1], cutoff=80, exponent=1, attenuation=[1, 0, 0.15])
         s.body(f"{k}_lamp").add_light(
             name=f"{k}_glow", active=False, diffuse=[1.0, 0.85, 0.55], castshadow=False, **glow

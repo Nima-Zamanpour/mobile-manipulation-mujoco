@@ -19,11 +19,9 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from lamp_map import LampMap, beam_above, hangs  # noqa: E402
-from lidar import find_lamp  # noqa: E402
+from lamp_map import LampMap, look  # noqa: E402
 
 TURNS = 15  # so many turns of the lidar make one picture
-SHADE = 0.07  # m from the middle of the points to the middle of the lamp
 NEAR = 7.0  # m, farther away a lamp has too few points
 COLORS = {"maybe": (0.6, 0.6, 0.6, 0.6), "found": (1.0, 0.6, 0.0, 1.0), "done": (0.2, 0.9, 0.3, 1.0)}
 
@@ -75,13 +73,7 @@ class LampMapNode(Node):
     @staticmethod
     def find(turns):
         points, own, eyes = (np.concatenate([np.atleast_2d(t[k]) if k == 2 else t[k] for t in turns]) for k in range(3))
-        eye, found = eyes.mean(0), []
-        for _, *p in find_lamp(points[~own], points[own], eye, len(turns)):
-            p = np.array(p)
-            p[:2] += SHADE * (p - eye)[:2] / np.hypot(*(p - eye)[:2])  # it only sees the near side of the shade
-            if all(np.linalg.norm(p - q) > 0.7 for q in found) and hangs(points[~own], p):
-                found.append(p)
-        return found, [beam_above(points[~own], p) for p in found], eye
+        return look(points[~own], points[own], eyes.mean(0), len(turns))
 
     def show(self):
         out = MarkerArray()
@@ -98,10 +90,12 @@ class LampMapNode(Node):
                 m.scale.x = m.scale.y = m.scale.z = size
                 m.color.r, m.color.g, m.color.b, m.color.a = COLORS[lamp.state]
                 out.markers.append(m)
-            if lamp.number and (hook := lamp.hook) is not None:  # here it is attached
-                m = Marker(ns="hook", id=k, type=Marker.CUBE)
+            known = lamp.known if lamp.number else None
+            for what, p in (("hook", known.hook), ("pole", known.pole)) if known else ():  # both ends of its beam
+                m = Marker(ns=what, id=k, type=Marker.CUBE)
                 m.header.frame_id = "map"
-                m.pose.position.x, m.pose.position.y, m.pose.position.z = *map(float, hook), z + 1.0
+                m.pose.position.x, m.pose.position.y, m.pose.position.z = *map(float, p[:2]), known.beam
+                m.pose.orientation.w = 1.0
                 m.scale.x = m.scale.y = m.scale.z = 0.12
                 m.color.g = m.color.a = 1.0
                 out.markers.append(m)

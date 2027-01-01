@@ -20,7 +20,7 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from search import ENOUGH, Search  # noqa: E402
+from search import ENOUGH, LITTLE, Search  # noqa: E402
 
 
 class ExploreNode(Node):
@@ -36,7 +36,7 @@ class ExploreNode(Node):
         self.create_subscription(OccupancyGrid, "global_costmap/costmap", self.on_costs, latched)
         self.goal = self.drive = self.thinking = None
         self.asked = 0  # counts the goals, so that an answer to an old one is ignored
-        self.failed = self.nothing = 0
+        self.failed = self.nothing = self.places = 0
         self.worker, self.newest, self.costs = ThreadPoolExecutor(1), None, None
         self.create_timer(0.5, self.work)
         self.done = False
@@ -64,7 +64,7 @@ class ExploreNode(Node):
         self.search.look(p)
         if goal is not None and self.search.gain(goal) > ENOUGH / 2:
             return "go on"
-        return self.search.next(p)
+        return self.search.next(p, enough=LITTLE if self.places < 3 else ENOUGH)
 
     def work(self):
         if self.done or self.newest is None or self.costs is None or not self.nav.server_is_ready():
@@ -98,6 +98,7 @@ class ExploreNode(Node):
         a = np.arctan2(*(to - p[:2])[::-1])
         g.pose.pose.orientation.w, g.pose.pose.orientation.z = float(np.cos(a / 2)), float(np.sin(a / 2))
         self.asked += 1
+        self.places += 1
         self.goal, k = to, self.asked
         self.nav.send_goal_async(g).add_done_callback(lambda f: self.on_answer(f.result(), k))
 

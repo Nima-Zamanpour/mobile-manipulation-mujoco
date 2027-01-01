@@ -2,7 +2,7 @@
 """The simulated garden as a ROS 2 robot: takes cmd_vel and gives the clock, odometry, 3D points and two flat scans.
 
 The service `change_bulb` lets the arms change the bulb of the lamp above the robot. While they plan a way, the simulated time
-stands still.
+stands still. The topic `arms` tells again and again how many jobs they have finished and how the last one ended, or "busy".
 
 The platform follows its speed commands without wheel physics. Its odometry drifts: the way comes from wheels that slip,
 the heading from the gyro in the lidar.
@@ -17,6 +17,8 @@ import mujoco
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
+from isaacimi.ros_tools import yaw_of
+from isaacimi.sim2d.motion import compose, relative
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -27,14 +29,21 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan, PointCloud2, PointField
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from tf2_ros import (
+    Buffer,
+    StaticTransformBroadcaster,
+    TransformBroadcaster,
+    TransformException,
+    TransformListener,
+)
+from visualization_msgs.msg import MarkerArray
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from change import Change  # noqa: E402
 from garden import START, build_garden, fold_arms  # noqa: E402
-from isaacimi.sim2d.motion import compose, relative  # noqa: E402
 from husky import RACK  # noqa: E402
-from lidar import flat_scan, scan  # noqa: E402
+from lamp_map import from_markers  # noqa: E402
+from learn_grab.grab import LearnedChange  # noqa: E402
+from lidar import OwnShape, flat_scan, scan  # noqa: E402
 from night import Bulbs, Night  # noqa: E402
 from robot import STEP  # noqa: E402
 from scene import Wind  # noqa: E402
@@ -85,6 +94,7 @@ class GardenNode(Node):
         self.pose, self.v, self.command, self.heard = np.array(START), np.zeros(2), np.zeros(2), -1.0
         # The map starts at the true place, so that it is easy to compare with the real garden
         self.odometry = Odometer(START, np.random.default_rng(seed))
+        self.own_shape = OwnShape(np.random.default_rng(seed))
         self.body = self.m.body("robot").id
         mujoco.mj_forward(self.m, self.d)
         own = self.m.body_rootid[self.m.geom_bodyid] == self.body
@@ -108,8 +118,12 @@ class GardenNode(Node):
         self.report = self.create_publisher(String, "truth/report", latched)
         self.results = self.create_publisher(String, "truth/bulbs", latched)
         self.create_service(Trigger, "change_bulb", self.on_change)
+        self.arms_say = self.create_publisher(String, "arms", latched)
         self.tf, self.fixed = TransformBroadcaster(self), StaticTransformBroadcaster(self)
         self.create_subscription(Twist, "cmd_vel", self.on_command, qos_profile_sensor_data)
+        self.lamps, self.buffer = {}, Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.create_subscription(MarkerArray, "lamps", lambda x: setattr(self, "lamps", from_markers(x)), latched)
         self.mast = self.d.site("lidar").xpos - [*START[:2], 0]
         self.fixed.sendTransform(self.transform("base_link", "lidar", (self.mast[0], 0.0, 0.0), self.mast[2]))
 
@@ -121,20 +135,34 @@ class GardenNode(Node):
         if self.arms:
             response.message = "the arms are busy"
             return response
-        far = np.hypot(*(np.array(self.garden.hooks)[:, :2] - self.pose[:2]).T)
-        k = int(far.argmin())
-        if far[k] > 1.2:  # the cameras see that
+        known = self.lamp_here()
+        if known is None:
             response.message = "no lamp here"
             return response
         self.answer = Future()
+        self.arms_say.publish(String(data=f"{len(self.jobs)} busy"))
         self.v[:] = 0
-        self.arms = Night(self.garden, self.d, self.bulbs, k, self.pose, self.wind, len(self.jobs), k in self.empty)
-        self.job = Change(self.arms, self.slots, k in self.empty)
+        # only the simulation needs to know which one it really is
+        k = int(np.hypot(*(np.array(self.garden.hooks)[:, :2] - self.pose[:2]).T).argmin())
+        seed, empty = len(self.jobs), k in self.empty
+        self.arms = Night(self.garden, self.d, self.bulbs, k, self.pose, self.wind, known, seed, empty)
+        self.job = LearnedChange(self.arms, self.slots, k in self.empty)
         self.job.tell = lambda text: self.get_logger().info(f"arms: {text}")
         self.motion, self.began = self.job.change(), self.d.time
         response.message = await self.answer
         response.success = response.message == "done"
         return response
+
+    def lamp_here(self):
+        """what the map says about the lamp in front of the robot, or None"""
+        try:
+            t = self.buffer.lookup_transform("map", "base_link", Time()).transform
+        except TransformException:
+            return None
+        here = t.translation.x, t.translation.y, yaw_of(t.rotation)
+        near = [x.seen_from(*here) for x in self.lamps.values()]
+        near = [x for x in near if np.hypot(*x.hook[:2]) < 1.2]
+        return min(near, key=lambda x: np.hypot(*x.hook[:2])) if near else None
 
     def work(self):
         """the arms do one step"""
@@ -162,7 +190,12 @@ class GardenNode(Node):
         )  # fmt: skip
         self.results.publish(String(data=json.dumps(dict(jobs=self.jobs, missed_box=self.bulbs.missed))))
         self.arms = None
+        self.tell_arms()
         self.answer.set_result(why)
+
+    def tell_arms(self):
+        last = "busy" if self.arms else self.jobs[-1]["says"] if self.jobs else "ready"
+        self.arms_say.publish(String(data=f"{len(self.jobs)} {last}"))
 
     def stamp(self):
         return Time(nanoseconds=round(self.d.time * 1e9)).to_msg()
@@ -202,10 +235,12 @@ class GardenNode(Node):
         self.true_pose.publish(p)
 
     def tell_scan(self):
-        around, own = scan(self.m, self.d, self.random)
+        points = scan(self.m, self.d, self.random)
         c, s = np.cos(self.pose[2]), np.sin(self.pose[2])
         turn, move = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]), self.d.site("lidar").xpos
-        around, own = (around - move) @ turn, (own - move) @ turn  # as seen from the lidar
+        points = (points - move) @ turn  # as seen from the lidar
+        mine = self.own_shape.covers(points, self.own_shape.measure(self.m, self.d))
+        around, own = points[~mine], points[mine]
         cloud = np.zeros((len(around) + len(own), 4), np.float32)  # the last number is 1 on the robot itself
         cloud[: len(around), :3], cloud[len(around) :, :3], cloud[len(around) :, 3] = around, own, 1
         p = PointCloud2(height=1, width=len(cloud), point_step=16, row_step=16 * len(cloud), is_dense=True)
@@ -272,6 +307,8 @@ class GardenNode(Node):
                 self.tell_scan()
             if k % 20 == 5:  # not while the arms work, because then they touch the lamp
                 self.watch()
+            if k % 100 == 0:
+                self.tell_arms()
             for _ in range(3):
                 rclpy.spin_once(self, timeout_sec=0)
             late = time.time() - start - k * TICK / self.speed

@@ -11,6 +11,7 @@ JOINT_SPEED = 1.6  # rad/s, half of what a UR5e can do
 FORCE_SPEED = 0.03  # m/s, the fastest motion while it feels its way
 TURN_SPEED = np.pi  # rad/s of the last joint, its real limit
 SOFTNESS = 400.0  # N s/m: how fast the arm gives in to a force
+NOISE = np.array([1.0] * 3 + [0.03] * 3)  # N and Nm, of the force sensor
 SPRING = 1000.0  # N/m: how strongly it holds its place sideways while it screws
 OPEN, CLOSED = 0, 255
 
@@ -27,7 +28,7 @@ class Arm:
         self.site = m.site(side + "grip").id
         self.sensor = [m.sensor(side + k).adr[0] for k in ("force", "torque")]
         self.angles = d.qpos[self.qpos].copy()
-        self.bias = random.normal(0, [1.0] * 3 + [0.03] * 3)  # what is left after setting the sensor to zero
+        self.bias = random.normal(0, NOISE)  # what is left after setting the sensor to zero
         self.felt = np.zeros(6)
         self.most = np.zeros(2)  # the largest force and torque of this job
 
@@ -42,7 +43,7 @@ class Arm:
         frame = self.d.site(self.side + "wrist").xmat.reshape(3, 3)
         raw = -np.concatenate([self.d.sensordata[a : a + 3] for a in self.sensor])
         self.most = np.maximum(self.most, [np.linalg.norm(raw[:3]), np.linalg.norm(raw[3:])])
-        raw += self.bias + self.random.normal(0, [1.0] * 3 + [0.03] * 3)
+        raw += self.bias + self.random.normal(0, NOISE)
         self.felt += 0.15 * (raw - self.felt)
         return frame @ self.felt[:3], frame @ self.felt[3:]
 
@@ -59,7 +60,7 @@ class Arm:
     def drift(self, velocity, turning):
         """moves for one STEP with a velocity (m/s) and a turning speed (rad/s) of the gripper"""
         jac = self.pose()[2]
-        speed = jac.T @ np.linalg.solve(jac @ jac.T + 1e-5 * np.eye(6), np.r_[velocity, turning])
+        speed = jac.T @ np.linalg.solve(jac @ jac.T + 1e-5 * np.eye(6), np.concatenate((velocity, turning)))
         speed *= min(1, np.pi / max(1e-9, abs(speed).max()))
         self.aim(self.angles + speed * STEP)
 
@@ -90,7 +91,8 @@ class Arm:
         self.bias -= rest
 
     def grip(self, closed, seconds=0.5):
-        start, goal = self.d.ctrl[self.fingers], CLOSED if closed else OPEN
+        """`closed` can also be a part, from 0 to 1"""
+        start, goal = self.d.ctrl[self.fingers], OPEN + closed * (CLOSED - OPEN)
         for i in range(round(seconds / STEP)):
             self.d.ctrl[self.fingers] = start + (goal - start) * min(1, 1.6 * i * STEP / seconds)
             self.feel()
@@ -103,14 +105,18 @@ class Arm:
 
     def move_joints(self, goal, speed=1.0):
         """`speed` is the highest one of the hand, in m/s"""
-        start, goal = self.angles.copy(), np.array(goal)
+        for angles in self.path(self.angles.copy(), goal, speed):
+            self.aim(angles)
+            self.feel()
+            yield
+
+    def path(self, start, goal, speed=1.0):
+        """the angles after every STEP on the way to a goal"""
+        goal = np.array(goal)
         way = [self.pose(start + t * (goal - start))[0] for t in np.linspace(0, 1, 30)]
         fastest = 29 * np.linalg.norm(np.diff(way, axis=0), axis=1).max()
         seconds = max(0.4, 1.9 * abs(goal - start).max() / JOINT_SPEED, 1.9 * fastest / speed)
-        for part in smooth(seconds):
-            self.aim(start + part * (goal - start))
-            self.feel()
-            yield
+        return start + smooth(seconds)[:, None] * (goal - start)
 
     def move_straight(self, place, frame, speed=0.12):
         start, now, _ = self.pose()
@@ -146,6 +152,14 @@ def smooth(seconds):
     """From 0 to 1, slow at both ends"""
     t = np.linspace(0, 1, max(2, round(seconds / STEP) + 1))[1:]
     return t**3 * (10 - 15 * t + 6 * t**2)
+
+
+def turned(axis, angle):
+    """Rotation by an angle around an axis of length 1"""
+    q, r = np.empty(4), np.empty(9)
+    mujoco.mju_axisAngle2Quat(q, axis, angle)
+    mujoco.mju_quat2Mat(r, q)
+    return r.reshape(3, 3)
 
 
 def frame(z, x):

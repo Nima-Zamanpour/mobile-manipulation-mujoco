@@ -6,9 +6,10 @@ import numpy as np
 from husky import BOX_AT, BOX_TOP, PADS, RACK, RACK_GLASS
 from robot import STEP, Arm
 from scene import build
-from world import Eyes, World, kinds
+from socket_camera import SocketCamera
+from world import Lidar, World, kinds
 
-OLD, NEW, LIT = [0.45, 0.42, 0.35, 0.9], [1, 1, 0.9, 0.7], [1.0, 0.9, 0.45, 1]
+OLD, NEW, LIT = [0.30, 0.27, 0.22, 0.9], [0.55, 0.60, 0.64, 0.6], [1.0, 0.9, 0.45, 1]  # burnt out, new but dark, on
 
 
 class Bulbs:
@@ -19,6 +20,7 @@ class Bulbs:
         self.m, self.d = m, d
         self.geoms = np.flatnonzero(m.geom_bodyid == m.body("bulb").id)
         self.look = m.geom_rgba[self.geoms].copy()
+        self.is_glass = [g for g in self.geoms if np.allclose(m.geom_rgba[g], m.geom("bulb_glass").rgba)]
         self.touch = m.geom_contype[self.geoms].copy(), m.geom_conaffinity[self.geoms].copy()
         self.old, self.missed = 0, 0
         for k in range(lamps):
@@ -31,6 +33,15 @@ class Bulbs:
         for part in ("cap", "neck", "glass"):
             alpha = color[3] > 0
             self.m.geom(f"{name}_{part}").rgba = color if part == "glass" else [0.7, 0.7, 0.72, alpha]
+        self._glow([self.m.geom(f"{name}_glass").id], color)
+
+    def glass(self, color):
+        """of the real bulb"""
+        self.m.geom_rgba[self.is_glass] = color
+        self._glow(self.is_glass, color)
+
+    def _glow(self, geoms, color):
+        self.m.geom_matid[geoms] = self.m.material("glowing").id if color is LIT else -1
 
     def hide(self):
         """no real bulb at the moment"""
@@ -48,13 +59,14 @@ class Bulbs:
         self.active, self.new = True, new
         self.m.geom_contype[self.geoms], self.m.geom_conaffinity[self.geoms] = self.touch
         self.m.geom_rgba[self.geoms] = self.look
+        self.glass(NEW if new else OLD)
         self.d.joint("bulb").qvel[:] = 0
 
 
 class Night(World):
-    """A place where the robot has parked below lamp `k`"""
+    """A place where the robot has parked below lamp `k`. `known` is what its map says about it, as seen from the robot"""
 
-    def __init__(self, garden, d, bulbs, k, pose, wind, seed=0, lamp_empty=False):
+    def __init__(self, garden, d, bulbs, k, pose, wind, known, seed=0, lamp_empty=False):
         self.random, self.bulbs, self.k = np.random.default_rng(seed), bulbs, k
         self.true_m, self.true_d, self.prefix, self.wind = garden.model, d, f"{k}_", wind
         x, y, a = pose
@@ -62,17 +74,16 @@ class Night(World):
             np.array([x, y, 0]),
             np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]),
         )
-        self.hang = self.turn.T @ (garden.hooks[k] - self.at)
-        self.m, self.names = build((0, 0), 0.0, self.hang, bulb=True, pole=garden.poles[k] - a, garden=False)
+        self.known, self.robot_at = known, np.zeros(2)
+        self.m, self.names = build((0, 0), 0.0, known.hook, bulb=True, garden=False)
         self.d = mujoco.MjData(self.m)
         self._pair_up()
         self.sync()
         self.arms = {side: Arm(self.m, self.d, side, self.names, self.random) for side in ("left_", "right_")}
         self.left, self.right = self.arms.values()
         self.d.ctrl[self.motors[1]] = d.ctrl[self.motors[0]]
-        self.eyes = Eyes(self, self.random)
-        self.eyes.look()
-        self.on_step, self.bumps, self.hardest = None, {}, 0.0
+        self.camera, self.lidar = SocketCamera(self, self.random.spawn(1)[0]), Lidar(self, self.random)
+        self.on_step, self.bumps, self.hardest, self.shines = None, {}, 0.0, False
         for name, value in kinds(self.m).items():
             setattr(self, name, value)
         self.true = kinds(self.true_m, self.prefix)
@@ -99,9 +110,8 @@ class Night(World):
         d.sensordata[self.felt[1]], d.time = t.sensordata[self.felt[0]], t.time
         mujoco.mj_kinematics(self.m, d)
 
-    def true_lamp(self):
-        neck, socket, axis = super().true_lamp()
-        return self.turn.T @ (neck - self.at), self.turn.T @ (socket - self.at), self.turn.T @ axis
+    def to_robot(self, points):
+        return (points - self.at) @ self.turn
 
     def command(self):
         self.true_d.ctrl[self.motors[0]] = self.d.ctrl[self.motors[1]]
@@ -109,7 +119,11 @@ class Night(World):
     def measure(self):
         self.sync()
         self._watch()
-        self.eyes.look()
+        self.lidar.look()
+        if self.bulbs.active and (self.true_lamp() == "lit") != self.shines:  # as soon as it touches the contact
+            self.shines = not self.shines
+            self.true_m.light(f"{self.k}_glow").active = self.shines
+            self.bulbs.glass(LIT if self.shines else NEW)
 
     def tick(self):
         """only for tests without ROS. Otherwise the garden does it"""
@@ -121,9 +135,9 @@ class Night(World):
         if self.on_step:
             self.on_step(self)
 
-    def look_at_lamp(self):
-        """what a camera sees from below: "empty", "dark" (a bulb is in it) or "lit". Only a new bulb touches the contact and
-        lights up"""
+    def true_lamp(self):
+        """ "empty", "dark" (a bulb is in it) or "lit". Only a new bulb touches the contact and lights up. The robot does not get
+        this, it has to look with its camera"""
         s, b = self.true_d.body(self.prefix + "socket"), self.true_d.body("bulb")
         way = s.xmat.reshape(3, 3).T @ (b.xpos - s.xpos)
         if not self.bulbs.active or np.hypot(*way[:2]) > 0.01 or not 0.003 < way[2] < 0.03:
@@ -153,7 +167,8 @@ class Night(World):
 
     def finish(self):
         """the bulb in the lamp is only shown from now on. Is it a new one and really in?"""
-        now = self.look_at_lamp()
+        now = self.true_lamp()
+        self.camera.close()
         if now != "empty":
             self.bulbs.show(f"{self.k}_shown", LIT if now == "lit" else OLD)
         self.true_m.light(f"{self.k}_glow").active = now == "lit"

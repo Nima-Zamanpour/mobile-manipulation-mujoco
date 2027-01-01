@@ -2,6 +2,7 @@
 # Runs both projects in Docker. Needs no GPU. On Windows, start it inside WSL.
 #   ./run.sh build         once: build the Docker images
 #   ./run.sh lamp          the robot explores a garden and changes the bulbs (seed:=2 for another garden, rviz:=false, speed:=2)
+#   ./run.sh drive [SEED]  drive the robot and move its arms by hand, on a page in the browser
 #   ./run.sh wall FILE     films both robots at the wall, for example wall.mp4
 #   ./run.sh [command]     a shell, or any other command; joins the running container if there is one
 set -e
@@ -28,6 +29,17 @@ case "${1:-bash}" in
     docker build -t "$NAME" docker
     ;;
   lamp) run ros2 launch lamp_changing/launch/map.launch.py rviz:=true "${@:2}" ;;
+  drive)
+    terminal=(-i)
+    [ -t 0 ] && [ -t 1 ] && terminal=(-it)
+    host=localhost ports=(-p 127.0.0.1:8090:8090)
+    if grep -qi microsoft /proc/version; then  # WSL does not always forward localhost to Windows, but this address works
+      host=$(hostname -I | cut -d ' ' -f 1)
+      ports+=(-p "$host:8090:8090")
+    fi
+    docker run --rm --init "${terminal[@]}" --name "$NAME-drive" "${ports[@]}" -e PAGE="http://$host:8090" -v "$PWD":/ws "$NAME" \
+      bash /ws/docker/setup.sh python3 lamp_changing/drive.py "${@:2}"
+    ;;
   wall) run python3 wall_assembly/demo.py "${2:-wall.mp4}" ;;
   *) run "${@:-bash}" ;;
 esac

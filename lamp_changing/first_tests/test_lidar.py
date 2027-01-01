@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from husky import STOWED  # noqa: E402
-from lidar import find_lamp, scan  # noqa: E402
+from lidar import OwnShape, find_lamp, scan  # noqa: E402
 from scene import Wind, build  # noqa: E402
 
 THINGS = ((4.6, 1.2), (-1.4, 0.6), (0.9, 1.6))
@@ -32,7 +32,9 @@ def job(seed):
     wind, cloud, truth = Wind(m, seed=seed), [], []
     wind.blow(d, 2)
     wind.blow(d, 2, lambda: (cloud.append(scan(m, d, r)), truth.append(d.body("socket").xpos.copy())))
-    p, own = (np.concatenate(c) for c in zip(*cloud))
+    p, shape, body = np.concatenate(cloud), OwnShape(r), d.body("robot").xmat.reshape(3, 3)
+    mine = shape.covers((p - d.site("lidar").xpos) @ body, shape.measure(m, d))
+    p, own = p[~mine], p[mine]
     truth = np.mean(truth, 0)
     t = time.time()
     best = find_lamp(p, own, d.site("lidar").xpos, len(cloud))

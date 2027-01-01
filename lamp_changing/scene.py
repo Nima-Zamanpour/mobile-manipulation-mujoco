@@ -42,15 +42,17 @@ def _light(s, night):
     s.worldbody.add_light(name="moon", diffuse=[0.16, 0.19, 0.28] if night else [0.7] * 3, specular=[0.05] * 3, **moon)
 
 
-def add_pole(w, hang, angle=0.0, name="pole"):
-    """`angle` is the direction from the hook to the pole"""
+def add_pole(w, hang, angle=0.0, name="pole", far=0.75, up=0.15):
+    """`angle` is the direction from the hook to the pole, `far` how far away it is and `up` how high the beam is above"""
     x, y, z = hang
     c, s = np.cos(angle), np.sin(angle)
-    foot = [x + 0.75 * c, y + 0.75 * s]
-    w.add_geom(name=name, type=CYLINDER, pos=[*foot, z / 2 + 0.1], size=[0.045, z / 2 + 0.1, 0], rgba=DARK)
-    beam = [*foot, z + 0.15, x - 0.05 * c, y - 0.05 * s, z + 0.15]
+    foot = [x + far * c, y + far * s]
+    w.add_geom(
+        name=name, type=CYLINDER, pos=[*foot, (z + up + 0.05) / 2], size=[0.045, (z + up + 0.05) / 2, 0], rgba=DARK
+    )
+    beam = [*foot, z + up, x - 0.05 * c, y - 0.05 * s, z + up]
     w.add_geom(type=CAPSULE, fromto=beam, size=[0.02, 0, 0], rgba=DARK)
-    w.add_geom(type=CAPSULE, fromto=[x, y, z + 0.15, x, y, z], size=[0.008, 0, 0], rgba=DARK)
+    w.add_geom(type=CAPSULE, fromto=[x, y, z + up, x, y, z], size=[0.008, 0, 0], rgba=DARK)
 
 
 def _garden(w, hang, pole=0.0):
@@ -116,17 +118,17 @@ def empty(night=True):
     return s
 
 
-def build(at, yaw, hang=HANG, night=True, held=False, bulb=False, pole=0.0, garden=True):
+def build(at, yaw, hang=HANG, night=True, held=False, bulb=False, pole=0.0, garden=True, **beam):
     """`held` only shows a bulb in the right gripper, `bulb` adds a real one that can move. `pole` is the
     direction from the lamp to its pole, 0 is behind the lamp as seen from the robot. Without `garden`, there is nothing
-    else around.
+    else around, and `beam` can change the length and height of the beam.
 
     Returns the model and the names of the joints of an arm."""
     s = empty(night)
     if garden:
         _garden(s.worldbody, hang, pole)
     else:
-        add_pole(s.worldbody, hang, pole)
+        add_pole(s.worldbody, hang, pole, **beam)
     add_lamp(s, hang)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # MuJoCo reports options of the attached models that it leaves out

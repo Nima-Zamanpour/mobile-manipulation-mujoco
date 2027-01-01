@@ -2,3 +2,5 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 MUJOCO_LOG.TXT
+# pictures for the training in Colab, made by learn_see/pictures.py
+lamp_pictures.zip

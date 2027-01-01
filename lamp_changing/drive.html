@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drive the robot</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px; background: #14171a; color: #e6e8ea; font: 14px/1.4 system-ui, sans-serif; }
+  main { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 10px; max-width: 1500px; margin: auto; }
+  figure { margin: 0; position: relative; background: #000; border-radius: 6px; overflow: hidden; }
+  figure img { display: block; width: 100%; user-select: none; -webkit-user-drag: none; }
+  figcaption { position: absolute; left: 8px; top: 6px; padding: 1px 7px; background: #000a; border-radius: 4px; font-size: 12px; }
+  #world { aspect-ratio: 8 / 5; cursor: grab; touch-action: none; }
+  .hands { display: grid; gap: 10px; align-content: start; }
+  .hands img { aspect-ratio: 4 / 3; }
+  .panel { display: flex; flex-wrap: wrap; gap: 10px 26px; margin-top: 10px; }
+  h2 { font-size: 13px; font-weight: 600; margin: 0 0 6px; color: #aab2b9; }
+  button { min-width: 44px; min-height: 34px; padding: 4px 9px; font: inherit; color: inherit; background: #2a3036; border: 1px solid #414950; border-radius: 5px; cursor: pointer; touch-action: none; }
+  button:hover { background: #363e45; }
+  button:focus-visible { outline: 2px solid #f2bd14; }
+  button.on, button.held { background: #f2bd14; border-color: #f2bd14; color: #15181a; }
+  kbd { font: 11px ui-monospace, monospace; opacity: .7; margin-left: 4px; }
+  .keys { display: grid; grid-template-columns: repeat(3, auto); gap: 5px; }
+  .row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+  #status { min-height: 20px; margin-top: 10px; color: #aab2b9; }
+  #status b { color: #ffb454; font-weight: 600; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } .hands { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <figure><img id="world" src="/world" alt="The robot in the garden"><figcaption>World: drag to look around, wheel to zoom</figcaption></figure>
+    <div class="panel">
+      <div><h2>Drive</h2>
+        <div class="keys">
+          <span></span><button data-drive="1,0">Forward<kbd>W</kbd></button><span></span>
+          <button data-drive="0,1">Left<kbd>A</kbd></button><button data-drive="-1,0">Back<kbd>S</kbd></button><button data-drive="0,-1">Right<kbd>D</kbd></button>
+        </div>
+      </div>
+      <div><h2>Arm</h2>
+        <div class="row"><button data-arm="left">Left<kbd>1</kbd></button><button data-arm="right">Right<kbd>2</kbd></button></div>
+        <div class="row"><button data-press="ready">Unfold<kbd>R</kbd></button><button data-press="fold">Fold<kbd>T</kbd></button></div>
+        <div class="row"><button data-press="grip" id="grip">Close gripper<kbd>G</kbd></button></div>
+      </div>
+      <div><h2>Move the hand</h2>
+        <div class="keys">
+          <button data-jog="2,1">Up<kbd>U</kbd></button><button data-jog="0,1">Forward<kbd>I</kbd></button><button data-jog="2,-1">Down<kbd>O</kbd></button>
+          <button data-jog="1,1">Left<kbd>J</kbd></button><button data-jog="0,-1">Back<kbd>K</kbd></button><button data-jog="1,-1">Right<kbd>L</kbd></button>
+        </div>
+      </div>
+      <div><h2>Turn the hand</h2>
+        <div class="keys">
+          <button data-jog="5,-1">Roll<kbd>,</kbd></button><button data-jog="4,1">Up<kbd>↑</kbd></button><button data-jog="5,1">Roll<kbd>.</kbd></button>
+          <button data-jog="3,1">Left<kbd>←</kbd></button><button data-jog="4,-1">Down<kbd>↓</kbd></button><button data-jog="3,-1">Right<kbd>→</kbd></button>
+        </div>
+      </div>
+      <div><h2>Light</h2>
+        <div class="row"><button data-light="mast">Mast flashlight<kbd>F</kbd></button><button data-light="left">Left hand<kbd>V</kbd></button><button data-light="right">Right hand<kbd>B</kbd></button></div>
+        <div class="row"><button data-light="lamps">Garden lamps<kbd>M</kbd></button><button data-light="day">Daylight<kbd>N</kbd></button><button data-light="shadows">Shadows<kbd>H</kbd></button></div>
+      </div>
+      <div><h2>Stop</h2><button data-press="stop">Stop all<kbd>Space</kbd></button></div>
+    </div>
+    <div id="status" role="status">Connecting…</div>
+  </section>
+  <section class="hands">
+    <figure><img src="/left" alt="Picture of the left gripper camera"><figcaption>Camera of the left hand</figcaption></figure>
+    <figure><img src="/right" alt="Picture of the right gripper camera"><figcaption>Camera of the right hand</figcaption></figure>
+  </section>
+</main>
+<script>
+const all = s => [...document.querySelectorAll(s)];
+const held = new Map();  // what is held down -> its button
+let arm = "left", orbit = [35, -20, 4], busy = false, moving = false;
+
+const KEYS = {};
+for (const b of all("button")) {
+  const k = b.querySelector("kbd")?.textContent;
+  if (k) KEYS[{ "↑": "arrowup", "↓": "arrowdown", "←": "arrowleft", "→": "arrowright", Space: " " }[k] || k.toLowerCase()] = b;
+}
+const isHeld = b => b.dataset.drive || b.dataset.jog;
+
+function wish() {
+  const drive = [0, 0], jog = [0, 0, 0, 0, 0, 0];
+  for (const b of new Set(held.values())) {
+    if (b.dataset.drive) b.dataset.drive.split(",").forEach((v, i) => drive[i] += +v);
+    else { const [i, v] = b.dataset.jog.split(","); jog[i] += +v; }
+  }
+  return { drive, [arm]: jog };
+}
+async function send(ask) {
+  try {
+    const r = await fetch("/", { method: "POST", body: JSON.stringify(ask) });
+    if (r.ok) show(await r.json());
+  } catch { document.getElementById("status").innerHTML = "<b>No connection to the simulation</b>"; }
+}
+async function tell() {
+  if (busy) return;
+  busy = true; await send({ wish: wish() }); busy = false;
+}
+function show(s) {
+  for (const b of all("[data-light]")) b.classList.toggle("on", s.lights[b.dataset.light]);
+  for (const b of all("[data-arm]")) b.classList.toggle("on", b.dataset.arm === arm);
+  document.getElementById("grip").firstChild.data = s.closed[arm] ? "Open gripper" : "Close gripper";
+  const p = document.getElementById("status");
+  p.textContent = `x ${s.x} m, y ${s.y} m, ${s.speed} m/s. Force at the ${arm} hand: ${s.force[arm]} N. `;
+  const note = [s.busy.length && `moving: ${s.busy.join(", ")}`, s.touch.length && `touching: ${s.touch.join(", ")}`, s.says].filter(Boolean).join(". ");
+  if (note) p.append(Object.assign(document.createElement("b"), { textContent: note }));
+}
+function tap(b) {
+  if (b.dataset.arm) { arm = b.dataset.arm; tell(); }
+  if (b.dataset.press) { if (b.dataset.press === "stop") release(); send({ press: b.dataset.press, side: arm }); }
+  if (b.dataset.light) send({ light: b.dataset.light });
+}
+function hold(id, b) { held.set(id, b); b.classList.add("held"); tell(); }
+function drop(id) { const b = held.get(id); if (!b) return; held.delete(id); if (![...held.values()].includes(b)) b.classList.remove("held"); setTimeout(tell, 0); }
+function release() { for (const id of [...held.keys()]) drop(id); }
+
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const b = KEYS[e.key.toLowerCase()];
+  if (!b) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  isHeld(b) ? hold("key" + e.code, b) : tap(b);
+});
+addEventListener("keyup", e => { if (KEYS[e.key.toLowerCase()]) e.preventDefault(); drop("key" + e.code); });
+addEventListener("blur", release);
+document.addEventListener("visibilitychange", () => document.hidden && release());
+for (const b of all("button")) {
+  if (isHeld(b)) {
+    b.addEventListener("pointerdown", e => { b.setPointerCapture(e.pointerId); hold("p" + e.pointerId, b); });
+    for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(end, e => drop("p" + e.pointerId));
+    b.addEventListener("contextmenu", e => e.preventDefault());
+  } else b.addEventListener("click", () => { tap(b); b.blur(); });
+}
+const world = document.getElementById("world");
+const turn = () => { if (moving) return; moving = true; setTimeout(() => { moving = false; send({ orbit }); }, 60); };
+world.addEventListener("pointerdown", e => world.setPointerCapture(e.pointerId));
+world.addEventListener("pointermove", e => {
+  if (!world.hasPointerCapture(e.pointerId)) return;
+  orbit = [orbit[0] - e.movementX * .4, Math.max(-89, Math.min(0, orbit[1] - e.movementY * .3)), orbit[2]]; turn();
+});
+world.addEventListener("wheel", e => { e.preventDefault(); orbit[2] = Math.max(1, Math.min(25, orbit[2] * Math.exp(e.deltaY * .001))); turn(); }, { passive: false });
+setInterval(tell, 100);
+</script>
+</body>
+</html>
