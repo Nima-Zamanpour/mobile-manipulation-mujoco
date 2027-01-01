@@ -28,6 +28,7 @@ from visualization_msgs.msg import MarkerArray
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from park import Ground, places  # noqa: E402
 
+PATIENCE = 10.0  # s after which the arms must be busy with what the robot has asked for
 LOOK = 2.0  # s in front of the lamp, so that the SLAM knows exactly where the robot stands
 
 
@@ -49,6 +50,8 @@ class ParkNode(Node):
             ActionClient(self, UndockRobot, "undock_robot"),
         )
         self.arms = self.create_client(Trigger, "change_bulb")
+        self.jobs, self.last, self.heard = 0, "ready", 0.0  # what the arms have said, and when
+        self.create_subscription(String, "arms", self.on_arms, latched)
         self.state = self.create_publisher(String, "parking", 10)
         self.done = self.create_publisher(Int32, "lamp_done", 10)
 
@@ -60,6 +63,10 @@ class ParkNode(Node):
             for m in message.markers
             if m.ns == kind and m.id in numbers
         }
+
+    def on_arms(self, message):
+        jobs, self.last = message.data.split(" ", 1)
+        self.jobs, self.heard = int(jobs), time.time()
 
     def say(self, text):
         self.get_logger().info(text)
@@ -91,13 +98,26 @@ class ParkNode(Node):
         return bool(good and good[0])
 
     def change_bulb(self):
-        """Returns "done" or what went wrong"""
+        """Returns "done" or what went wrong. In two whole nights, the answer got lost on its way. So the robot also listens to
+        what the arms say about their last job"""
         self.arms.wait_for_service()
-        over = threading.Event()
-        answer = self.arms.call_async(Trigger.Request())
-        answer.add_done_callback(lambda _: over.set())
-        over.wait()
-        return answer.result().message
+        before = self.jobs
+        while True:
+            over, asked = threading.Event(), time.time()
+            answer = self.arms.call_async(Trigger.Request())
+            answer.add_done_callback(lambda _, over=over: over.set())
+            while not over.wait(2):
+                # While the arms plan, they are silent. So only what they have said some time after the question counts
+                if self.last == "busy" or self.heard < asked + PATIENCE:
+                    continue
+                self.arms.remove_pending_request(answer)
+                if self.jobs > before:
+                    self.get_logger().warn("the answer of the arms got lost")
+                    return self.last
+                self.get_logger().warn("the arms did not hear it, asking again")
+                break
+            else:
+                return answer.result().message
 
     @staticmethod
     def pose(p):

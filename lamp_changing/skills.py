@@ -1,15 +1,16 @@
 """What the robot can do: plan a free way, catch the swinging lamp, screw a bulb in and out.
 
-The skills only use what a real robot would know: the lidar, pictures (Eyes), joint angles, the width of the gripper and the
-force sensor. They check themselves and say what went wrong."""
+The skills only use what a real robot would know: the lidar, pictures of the right hand's camera, joint angles, the width of
+the gripper and the force sensor. They check themselves and say what went wrong."""
 
 import mujoco
 import numpy as np
 from bulb import DEPTH, GLASS_AT, PITCH
 from husky import PADS, STOWED
 from lamp_watch import LampWatch, find_pole
-from robot import FORCE_SPEED, SOFTNESS, SPRING, STEP, TURN_SPEED, frame, smooth
-from scene import NECK, build
+from robot import FORCE_SPEED, SOFTNESS, SPRING, STEP, TURN_SPEED, frame, smooth, turned
+from scene import NECK, SOCKET, build
+from socket_camera import LATE, bulb_in, find_both
 from world import kinds
 
 CLEAR = 0.005, 0.015  # m, free space around the arms: at both ends of a way, and between them
@@ -18,9 +19,19 @@ WAIT_AND_REACH = (0.24, 0.13), (0.20, 0.13), (0.24, 0.09), (0.20, 0.09), (0.16, 
 PUSH, FEEL, PULL = 5.0, 4.0, 10.0  # N: while screwing, to touch, to test whether the bulb holds
 TIGHT = 1.0  # Nm
 STOP = "too much force", "lamp lost"
+NOT_FOUND = "socket not found in the picture"
 TOO_MUCH = 60.0  # N, the arm stops at once
+UNDER_HAND = 0.095  # m, so far the opening of the socket is below the left hand, 1 cm more or less
+# Part of the outlines that must fit to the edges in the picture, usually it is above 0.7. Less is enough for the socket while the
+# left hand feels the lamp, because then it must be there
+SURE, SURE_OF_SOCKET = 0.6, 0.5
+AT_TIPS = 0.017  # m, if the neck is farther from the middle of the left pads towards their tips, it can slip out
+TOO_FAR = 0.028  # m, here the lamp gets lost if the fingers open a little
+LOOSE = 0.10  # so much the fingers open to slide along the neck, about 5 mm on each side
+BEND = 0.03  # how far the arm must stay from poses in which it cannot move in every direction (smallest singular value)
 DEEPER = 0.008  # m, so much deeper than the middle of the pads the neck should be when the fingers close
 HELD = 0.12, 0.312  # how closed the fingers are around the neck. More closed: only the tips hold it, and it slips out
+BEHIND = 0.55  # they close up to here if the neck rolls behind the pads. The hand still has it then
 QUIET = 25  # checks of 20 ms each. So long the way must be free before the arm goes on
 BLIND = 0.25  # s without seeing the lamp
 TOUCH = 35.0  # N, more than the gripper weighs: something is in the way
@@ -43,10 +54,12 @@ class Planner:
         self.kind = np.array([self.kinds.index(x) for x in belongs])  # of every geom
         self.can_touch, self.masks = (self.m.geom_contype.copy(), self.m.geom_conaffinity.copy()), {}
         self.margin, self.ends = self.m.geom_margin.copy(), []
+        self.body_margin = self.m.body_margin.copy()
         self.d = mujoco.MjData(self.m)
         self.random, self.bulb_at = np.random.default_rng(0), []  # "hand" and "lamp" are possible
         self.blocked = [0, None]  # by which swing of the lamp and which bulb
         self.at_rack = False  # may the gripper touch the rack and the box?
+        self.elsewhere = {}  # angles of an arm that is not there yet, to ask what would be free then
         self.lamp, self.hook, self.swings = np.array([0, 0, -1.0]), hook, []
         self.bulb = self.m.joint("bulb").qposadr[0]
         parts = [f"{f}_{k}_joint" for f in ("right", "left") for k in ("driver", "spring_link", "follower")]
@@ -74,10 +87,11 @@ class Planner:
         self._only(side, bulb == "hand" and side == "right_")
         at_end = not self.ends or any(abs(angles - e).max() < 0.15 for e in self.ends)
         at_end &= not (near_lamp and side == "left_")  # a swinging lamp needs more space beside the forearm
-        self.m.geom_margin[:] = self.margin + CLEAR[0 if at_end else 1] / 2  # both geoms have a margin
-        if bulb == "hand" and not near_lamp:  # a light touch is enough to turn the bulb in the fingers
-            self.m.geom_margin[self.is_bulb] += 0.015
+        # a light touch is enough to turn the bulb in the fingers
+        self._keep_away(CLEAR[0 if at_end else 1], 0.015 if bulb == "hand" and not near_lamp else 0.0)
         d.qpos[:] = w.d.qpos
+        for other, there in self.elsewhere.items():
+            d.qpos[w.arms[other].qpos] = there
         swing = np.array([1 - self.lamp[2], self.lamp[1], -self.lamp[0], 0])  # turns "down" into this direction
         d.qpos[self.m.joint("swing").qposadr[0] :][:4] = swing / np.linalg.norm(swing)
         d.qpos[w.arms[side].qpos] = angles
@@ -95,20 +109,24 @@ class Planner:
         mujoco.mj_collision(self.m, d)
         return not self._touches(self._forbidden, side, near_lamp, bulb, self.at_rack)
 
+    def _keep_away(self, room, bulb=0.0):
+        """how close things may come, and how much farther away the bulb must stay"""
+        self.m.geom_margin[:] = self.margin + room / 2  # both geoms have a margin
+        self.m.geom_margin[self.is_bulb] += bulb
+        self.m.body_margin[:] = self.body_margin + room / 2 + bulb  # MuJoCo leaves out bodies that are farther apart
+
     def _only(self, side, with_bulb):
         """Leaves out what cannot be in the way of this arm, which saves most of the time: contacts without the arm, and
         those inside its own gripper. `with_bulb`: the bulb belongs to the gripper"""
         if (side, with_bulb) not in self.masks:
             names = [self.kinds[k][0] for k in self.kind]
             grip = np.array([n.startswith(side + "gripper") or with_bulb and n == "bulb" for n in names])
-            part = np.where(
-                grip, 1, np.where([n.startswith(side) for n in names], 0, 2)
-            )  # arm, gripper or something else
+            mine = np.array([n.startswith(side) for n in names])
+            part = np.where(grip, 1, np.where(mine, 0, 2))  # arm, gripper or something else
             matters = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 0]])
             can, may = np.zeros((2, len(names)), np.int32)
-            for bit in range(
-                3
-            ):  # the model uses three bits for what can touch what. Here, each part gets its own three
+            # The model uses three bits for what can touch what. Here, each part gets its own three
+            for bit in range(3):
                 for k in range(3):
                     can |= (self.can_touch[0] >> bit & 1) * (part == k) << 3 * bit + k
                     may |= (self.can_touch[1] >> bit & 1) * matters[part, k] << 3 * bit + k
@@ -155,7 +173,7 @@ class Planner:
         """is the arm away from the robot itself and the other arm? Fast enough to ask while it moves"""
         w, d = self.w, self.d
         self._only(side, False)
-        self.m.geom_margin[:] = self.margin + room / 2
+        self._keep_away(room)
         d.qpos[:] = w.d.qpos
         d.qpos[w.arms[side].qpos] = angles
         d.qpos[self.bulb : self.bulb + 7] = [0, 0, -2, 1, 0, 0, 0]
@@ -344,6 +362,7 @@ class Job:
         self.tilted = turn
         self.home = self.home + self.away * turn[:, 2]
         for _ in range(tries):
+            weight = arm.feel()[0]  # of the empty hand
             closed = yield from self._follow_and_close(arm, turn)
             if self.caught:
                 return "the gripper is caught in the lamp, stopped"
@@ -351,7 +370,7 @@ class Job:
             if closed and HELD[0] < arm.width < HELD[1]:
                 self.note(f"lamp caught, fingers at {arm.width:.2f}")
                 yield from arm.move_straight(self.lamp.hook - [0, 0, self.lamp.below - 0.002], _level(turn), 0.08)
-                yield from arm.wait(0.3)
+                yield from self._relax(arm, weight)
                 if self.holds_lamp():
                     self.w.lidar.on = False
                     self.see_lamp(self.lamp.hook - [0, 0, self.lamp.below])
@@ -362,6 +381,14 @@ class Job:
             self.note(f"missed the lamp, once more ({why})")
             yield from arm.grip(False, 0.3)
         return "lamp not caught"
+
+    def _relax(self, arm, weight):
+        """The hand never holds the neck at exactly the planned height, so it pushes the lamp up or pulls at the cable. It gives
+        in upwards and downwards until it only feels its own weight. Otherwise the neck slowly slips through the fingers"""
+        for _ in range(round(1.0 / STEP)):
+            force = (arm.feel()[0] - weight)[2]
+            arm.drift(np.array([0, 0, np.clip(force / SOFTNESS, -FORCE_SPEED, FORCE_SPEED)]), np.zeros(3))
+            yield
 
     def _go_to_lamp(self, arm, way):
         """A gust can push the lamp farther than it swung before. So the arm looks ahead all the time and goes back on its
@@ -399,7 +426,8 @@ class Job:
         return True
 
     def holds_lamp(self):
-        return HELD[0] < self.w.left.width < HELD[1] + 0.03
+        """is the neck still in the hand? If it gets lost, the fingers close completely, to about 0.8"""
+        return HELD[0] < self.w.left.width < BEHIND
 
     def _way_to_lamp(self, arm):
         """to a place in front of the lamp from where the arm can follow it"""
@@ -559,10 +587,12 @@ class Job:
         for q in way or []:
             yield from self.w.left.move_joints(q)
 
-    def _park_right(self):
-        """back on the same way. When it was planned, it was also free with a bulb in the hand"""
+    def _park_right(self, again=False):
+        """back on the same way. When it was planned, it was also free with a bulb in the hand. `again`: plan a new one, because
+        the left arm has moved"""
         yield from self._spin(0)  # screwing has wound up the last joint
-        way = self.came_by[::-1]
+        yield from self.look_up()
+        way = again and self.plan.way("right_", self.came_by[0]) or self.came_by[::-1]
         if self.w.right.width > 0.1:  # with a bulb it stays a little higher
             place, turn, _ = self.w.right.pose(way[-1])
             higher = self.w.right.solve(place + [0, 0, 0.04], turn, way[-1])
@@ -575,7 +605,7 @@ class Job:
 
     def work(self, new_bulb):
         """screws a new bulb in or takes the old one out. Returns None or what went wrong"""
-        why = yield from self.hold_and_reach(["hand" if new_bulb else "lamp"])
+        why = yield from self.hold_and_reach(["hand" if new_bulb else "lamp"], new_bulb)
         if why:
             return why
         why = yield from (self.screw_in() if new_bulb else self.screw_out())
@@ -584,14 +614,14 @@ class Job:
         yield from self.let_go()
         return why
 
-    def hold_and_reach(self, bulb_at):
+    def hold_and_reach(self, bulb_at, empty=False):
         """The left arm holds the lamp, the right gripper is below it. If one of them has no free way, the left one takes
-        the lamp from another side."""
+        the lamp from another side. `empty`: there is no bulb in the lamp"""
         why = yield from self.learn_lamp()
         if why:
             return why
         self.plan.bulb_at = bulb_at
-        for _ in range(3):
+        for k in range(3):
             why = yield from self.catch()
             if why == "lamp not caught":
                 self.note("trying it from another side")
@@ -599,9 +629,10 @@ class Job:
                 continue
             if why:
                 return why
-            yield from self.find_socket()
+            # The left hand feels where the lamp is, and it hangs almost straight. This is good enough to get below it
+            self.place, self.axis = self.w.left.pose()[0] - [0, 0, UNDER_HAND], np.array([0, 0, 1.0])
             now, self.plan.bulb_at = self.plan.bulb_at, ["lamp", "hand"]  # one on the way there, the other one back
-            why = yield from self.go_below(-0.10)
+            why = yield from self._get_below(not empty, last=k == 2)
             if not why:
                 break
             self.plan.bulb_at = now
@@ -611,45 +642,145 @@ class Job:
             yield from self.watch(4)
         return why
 
+    def _get_below(self, bulb, last):
+        """The right hand goes below the lamp, first with the rough place and then exactly. `last`: there will be no other try, so
+        it also goes on if the lamp is not held well"""
+        why = yield from self.go_below(-0.10, unsure=True)
+        if why:
+            return why
+        why = yield from self.find_socket(bulb)
+        off, pushed = 0 if why else self._at_tips(), False
+        if off > TOO_FAR:
+            why = "only the ends of the fingertips hold the lamp"
+        elif off > AT_TIPS:
+            pushed = True
+            why = yield from self._hold_deeper(off, bulb)
+            if not why and not last and self._at_tips() > AT_TIPS:
+                why = "only the fingertips hold the lamp"
+        if not why and not pushed and self._can_go_up(self.w.right.angles, -0.10):
+            return None
+        self.note(why or "going below the lamp again, now with the exact place")
+        yield from self._park_right(again=pushed)
+        return why or (yield from self.go_below(-0.10))
+
+    def _at_tips(self):
+        """how far the neck is from the middle of the pads towards the fingertips, in m"""
+        hand, turn, _ = self.w.left.pose()
+        neck = self.place + self.axis * ((hand - self.place)[2] / self.axis[2])
+        return (neck - hand) @ turn[:, 2]
+
+    def _hold_deeper(self, off, bulb):
+        """Pushes the hand forward with loose fingers and looks for the socket again. The wind moves the lamp meanwhile, but the
+        palm stops it. Returns None or what went wrong"""
+        arm, before = self.w.left, self.place
+        place, turn, _ = arm.pose()
+        self.note(f"only the fingertips hold the lamp, {1000 * off:.0f} mm off centre. Pushing the hand forward")
+        weight, loose = arm.feel()[0], (arm.width - LOOSE) / 0.8
+
+        def fingers():
+            yield from arm.grip(loose, 0.15)
+            yield from arm.wait(0.2)
+            yield from arm.grip(True, 0.2)
+
+        yield from _both(arm.move_straight(place + (off + DEEPER) * turn[:, 2], turn, 0.2), fingers())
+        yield from arm.grip(True, 0.2)
+        yield from arm.wait(0.3)
+        yield from self._relax(arm, weight)
+        for moved in (-0.012, 0.03):  # mostly the lamp is at the palm now, but sometimes the hand has taken it along
+            self.place = before + moved * turn[:, 2]
+            why = yield from self.find_socket(bulb)
+            if why != NOT_FOUND:
+                break
+        return why
+
     # The right arm
 
-    def find_socket(self):
-        """from below, average over half a second"""
-        places, axes = [], []
-        for _ in range(round(0.5 / STEP)):
-            p, a = self.w.eyes.socket()
-            places.append(p), axes.append(a)
-            yield
-        self.axis = np.mean(axes, 0) / np.linalg.norm(np.mean(axes, 0))
-        self.place = np.mean(places, 0)
+    def holds_bulb(self):
+        return 0.1 < self.w.right.width < 0.6
 
-    def go_below(self, depth):
-        """the point between the fingers comes to where the middle of the glass is, if the bulb is so deep in the socket"""
+    def find_socket(self, bulb=False):
+        """Looks up into the lamp and goes exactly below the socket. `bulb`: is one in the lamp? The camera is never mounted
+        exactly as planned, so the hand turns by half a turn for a second picture. Returns None or what went wrong"""
+        arm = self.w.right
+        for turns in ((0, np.pi), (np.pi / 2, -np.pi / 2)):  # the second pair only if the first one does not fit
+            seen = []
+            for turn in turns:
+                yield from self._spin(turn)
+                yield from arm.wait(0.2)
+                if not self.holds_lamp():
+                    return "lamp lost"
+                hand, frame_of_hand, _ = arm.pose()
+                held = (hand, frame_of_hand[:, 2]) if arm.width > 0.1 else None
+                seen.append((*self.w.camera.picture(), self.place, self.axis, bulb, held))
+            yield from self._spin(0)
+            yield from arm.wait(LATE)
+            place, axis, sure = find_both(*seen)
+            if sure > SURE_OF_SOCKET:
+                break
+        else:
+            return NOT_FOUND
+        self.place, self.axis = place, axis
+        self.see_lamp(place + axis * (SOCKET - NECK))
+        yield from self.line_up(-0.10)
+        yield from arm.zero()
+        return None
+
+    def line_up(self, depth):
+        """turns the hand to the direction of the socket and brings it below"""
+        turn = self.w.right.pose()[1]
+        way = np.cross(turn[:, 2], self.axis)
+        angle = np.linalg.norm(way)
+        if angle > 1e-6:
+            turn = turned(way / angle, np.arcsin(min(1, angle))) @ turn
+        yield from self.w.right.move_straight(self.place + self.axis * (depth + GLASS_AT), turn, 0.06)
+
+    def look_up(self):
+        """What is in the lamp? None if the lamp is not in the picture. It has to look before the right hand leaves the lamp"""
+        if self.holds_bulb():
+            self.lamp_shows = "empty"
+            return
+        if self.height() - GLASS_AT > -0.09:
+            yield from self.up_to(-0.10)
+        yield from self.w.right.wait(0.2)
+        gray, *camera = self.w.camera.picture()
+        dark = self.w.camera.picture(flash=False)[0]
+        shows, sure = bulb_in(gray, dark, *camera, self.place, self.axis)
+        self.lamp_shows = shows if sure > SURE else None  # it could also be gone
+        yield from self.w.right.wait(LATE)
+
+    def go_below(self, depth, unsure=False):
+        """The point between the fingers comes to where the middle of the glass is, if the bulb is so deep in the socket.
+        `unsure`: only the left hand has felt the lamp so far. It can be 2 cm further ahead or back between its fingers"""
         arm, goal = self.w.right, self.place + self.axis * (depth + GLASS_AT)
         poses = [(goal, frame(self.axis, [1, 0, 0]))]
-
-        def can_go_up(q):
-            """free on the whole way up, with the gripper turned in every direction?"""
-            place, turn, _ = arm.pose(q)
-            for up in (0, 0.04, 0.08, DEPTH - depth):
-                q = arm.solve(place + up * self.axis, turn, q)
-                if q is None:
-                    return False
-                for a in np.linspace(-np.pi, np.pi, 13):
-                    if not self.plan.free("right_", np.r_[q[:5], a], near_lamp=up > 0.05):
-                        return False
-            return True
-
-        for search in (200, 600):  # a short search in all of them first. One turn is left in both directions
-            way = self.plan.reach("right_", poses, can_go_up, tries=60, last=0, search=search)
+        neck, ahead = self.plan.m.body("lamp").pos + NECK * self.plan.lamp, self.w.left.pose()[1][:, 2]
+        places = [neck, neck + 0.02 * ahead, neck - 0.02 * ahead]
+        # a short search in all of them first. One turn is left in both directions
+        for search, careful in ((200, unsure), (600, unsure), (600, False), (2000, False)):
+            self.plan.swings = places if careful else []
+            way = self.plan.reach("right_", poses, lambda q: self._can_go_up(q, depth), tries=60, last=0, search=search)
             if way:
                 break
+        self.plan.swings = []
         if not way:
             return "no way below the lamp"
         self.came_by = [arm.angles.copy(), *way]
         for q in way:
             yield from arm.move_joints(q, 0.5 if arm.width > 0.1 else 1.0)
         yield from arm.zero()
+
+    def _can_go_up(self, q, depth):
+        """is the arm free on the whole way up, with the gripper turned in every direction?"""
+        arm = self.w.right
+        place, turn, _ = arm.pose(q)
+        for up in (0, 0.04, 0.08, DEPTH - depth):
+            q = arm.solve(place + up * self.axis, turn, q)
+            if q is None or np.linalg.svd(arm.pose(q)[2], compute_uv=False)[-1] < BEND:
+                return False
+            for a in np.linspace(-np.pi, np.pi, 13):
+                if not self.plan.free("right_", np.r_[q[:5], a], near_lamp=up > 0.05):
+                    return False
+        return True
 
     def up_to(self, depth, speed=0.10):
         arm = self.w.right
@@ -659,7 +790,8 @@ class Job:
     def press(self, force, seconds=None, turn_to=None, stop=None, limit=3.0):
         """pushes along the socket with a force and gives in sideways. Turns the last joint, if wanted.
 
-        Returns "too much force", "lamp lost", "stuck" if the torque gets larger than the limit, "stopped" if `stop` says so, otherwise None"""
+        Returns "too much force", "lamp lost", "stuck" if the torque gets larger than the limit, "stopped" if `stop` says so,
+        otherwise None"""
         arm, axis = self.w.right, self.axis
         stuck, speed, start = 0, 0.0, self.w.d.time
         way = 0 if turn_to is None else np.sign(turn_to - arm.angles[5])
@@ -727,18 +859,29 @@ class Job:
             arm.feel()
             yield
 
+    def _leave_bulb(self):
+        """lets go of a bulb in the thread and goes straight down. Otherwise the arm would pull the lamp along"""
+        yield from self.w.right.grip(False, 0.3)
+        yield from self.up_to(-0.10)
+
     def screw_in(self, tries=2):
         """if it fails twice, the bulb is crooked in the fingers, and more tries would only make it worse"""
         for _ in range(tries):
+            self.in_thread = False
             why = yield from self._screw_in_once()
+            if why in STOP and self.in_thread:
+                yield from self._leave_bulb()
+                return why
             if why not in ("bulb is not in the thread", "too much force"):
                 return why
             self.note(f"{why}, once more")
-            yield from self.up_to(-0.02)
+            yield from self.up_to(-0.10)
             if self.w.right.width > 0.6:
                 return "bulb lost"
             yield from self._spin(0)
-            yield from self.find_socket()
+            lost = yield from self.find_socket()
+            if lost:
+                return lost
         return why
 
     def _screw_in_once(self):
@@ -760,6 +903,7 @@ class Job:
             too_little = rises < (0.003 if grips == 1 else 0.6 * expected)
             if (yield from self.comes_off()) or why != "stuck" and too_little:
                 return "bulb is not in the thread"
+            self.in_thread = True
             if grips == 1:
                 self.note(f"in the thread, {1000 * rises:.1f} mm")
             if why == "stuck":
@@ -783,6 +927,7 @@ class Job:
                 return why
             why = yield from self.press(-1, turn_to=-full, limit=3.0)
             if why == "lamp lost":
+                yield from self._leave_bulb()
                 return why
             if (yield from self.comes_off()):
                 self.note(f"old bulb is out after {grips} grips")

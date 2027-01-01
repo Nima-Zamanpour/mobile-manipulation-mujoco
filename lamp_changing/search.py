@@ -8,6 +8,7 @@ HALF = 30.0  # m, the plan reaches this far around the origin of the map
 SEE = 5.0  # m, from here the lidar finds a lamp for sure
 ROOM = 0.70  # m from the middle of the robot to the next thing
 ENOUGH = 1.5  # m^2 of new ground, less is not worth the way
+LITTLE = 0.3  # m^2, for the first few places. There the map is still small, and the SLAM sometimes adds nothing to it at first
 FAR = 0.12  # per m: how much a long way counts against a place
 UNKNOWN, FREE, FULL = -1, 0, 1
 N = round(2 * HALF / CELL)
@@ -85,7 +86,7 @@ class Search:
             far[front] = k * CELL * 1.2
         return far
 
-    def next(self, start, tries=200):
+    def next(self, start, tries=200, enough=ENOUGH):
         """The place with the most new ground for the way, or None if there is nothing left to see"""
         far = self.ways(start)
         i, j = np.nonzero(far > 0.5)
@@ -98,6 +99,6 @@ class Search:
                 continue
             new = self.gain(p)
             worth = new * np.exp(-FAR * far[cell(p)])
-            if new > ENOUGH and (best is None or worth > best[0]):
+            if new > enough and (best is None or worth > best[0]):
                 best = worth, new, p
         return best and best[1:]

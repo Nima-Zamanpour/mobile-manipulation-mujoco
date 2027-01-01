@@ -25,7 +25,7 @@ from visualization_msgs.msg import MarkerArray
 
 HERE = Path(__file__).resolve().parent.parent
 SCALE = 40  # pixels per m
-PALE, INK, ORANGE, GREEN, GRAY = (250, 250, 250), (60, 50, 40), (0, 140, 255), (80, 190, 60), (170, 170, 170)
+PALE, INK, ORANGE, GRAY = (250, 250, 250), (60, 50, 40), (0, 140, 255), (170, 170, 170)
 
 
 class Watch(Node):

@@ -2,7 +2,7 @@
 """The simulated garden as a ROS 2 robot: takes cmd_vel and gives the clock, odometry, 3D points and two flat scans.
 
 The service `change_bulb` lets the arms change the bulb of the lamp above the robot. While they plan a way, the simulated time
-stands still.
+stands still. The topic `arms` tells again and again how many jobs they have finished and how the last one ended, or "busy".
 
 The platform follows its speed commands without wheel physics. Its odometry drifts: the way comes from wheels that slip,
 the heading from the gyro in the lidar.
@@ -118,6 +118,7 @@ class GardenNode(Node):
         self.report = self.create_publisher(String, "truth/report", latched)
         self.results = self.create_publisher(String, "truth/bulbs", latched)
         self.create_service(Trigger, "change_bulb", self.on_change)
+        self.arms_say = self.create_publisher(String, "arms", latched)
         self.tf, self.fixed = TransformBroadcaster(self), StaticTransformBroadcaster(self)
         self.create_subscription(Twist, "cmd_vel", self.on_command, qos_profile_sensor_data)
         self.lamps, self.buffer = {}, Buffer()
@@ -139,6 +140,7 @@ class GardenNode(Node):
             response.message = "no lamp here"
             return response
         self.answer = Future()
+        self.arms_say.publish(String(data=f"{len(self.jobs)} busy"))
         self.v[:] = 0
         # only the simulation needs to know which one it really is
         k = int(np.hypot(*(np.array(self.garden.hooks)[:, :2] - self.pose[:2]).T).argmin())
@@ -188,7 +190,12 @@ class GardenNode(Node):
         )  # fmt: skip
         self.results.publish(String(data=json.dumps(dict(jobs=self.jobs, missed_box=self.bulbs.missed))))
         self.arms = None
+        self.tell_arms()
         self.answer.set_result(why)
+
+    def tell_arms(self):
+        last = "busy" if self.arms else self.jobs[-1]["says"] if self.jobs else "ready"
+        self.arms_say.publish(String(data=f"{len(self.jobs)} {last}"))
 
     def stamp(self):
         return Time(nanoseconds=round(self.d.time * 1e9)).to_msg()
@@ -300,6 +307,8 @@ class GardenNode(Node):
                 self.tell_scan()
             if k % 20 == 5:  # not while the arms work, because then they touch the lamp
                 self.watch()
+            if k % 100 == 0:
+                self.tell_arms()
             for _ in range(3):
                 rclpy.spin_once(self, timeout_sec=0)
             late = time.time() - start - k * TICK / self.speed

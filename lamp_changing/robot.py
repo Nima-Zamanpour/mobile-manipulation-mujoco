@@ -91,7 +91,8 @@ class Arm:
         self.bias -= rest
 
     def grip(self, closed, seconds=0.5):
-        start, goal = self.d.ctrl[self.fingers], CLOSED if closed else OPEN
+        """`closed` can also be a part, from 0 to 1"""
+        start, goal = self.d.ctrl[self.fingers], OPEN + closed * (CLOSED - OPEN)
         for i in range(round(seconds / STEP)):
             self.d.ctrl[self.fingers] = start + (goal - start) * min(1, 1.6 * i * STEP / seconds)
             self.feel()
@@ -151,6 +152,14 @@ def smooth(seconds):
     """From 0 to 1, slow at both ends"""
     t = np.linspace(0, 1, max(2, round(seconds / STEP) + 1))[1:]
     return t**3 * (10 - 15 * t + 6 * t**2)
+
+
+def turned(axis, angle):
+    """Rotation by an angle around an axis of length 1"""
+    q, r = np.empty(4), np.empty(9)
+    mujoco.mju_axisAngle2Quat(q, axis, angle)
+    mujoco.mju_quat2Mat(r, q)
+    return r.reshape(3, 3)
 
 
 def frame(z, x):

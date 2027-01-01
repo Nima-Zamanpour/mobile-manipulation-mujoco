@@ -22,10 +22,9 @@ WIDE, HIGH = 160, 120  # of the pictures. They are drawn twice as large, which m
 KINDS = "cone", "drum", "bell", "globe", "plate"
 BOTTOM = 0.915  # m below the hook, here the neck ends in the shade
 HOLD = 0.39  # part of the neck above the place where the fingers should hold it, as for the first lamp
-AT_SHADE = 0.91  # m below the hook, the origin of the mesh of the shade
 # The lamp shows a copy of its bulb. Drawing the others takes most of the time, and this camera hardly ever sees them
 HIDDEN = "bulb", "husky", "lidar", "left_gripper_base_mount", "right_gripper_base_mount", "right_gripper_base"
-LABELS = "neck 3, axis 3, radius, pixels, lidar neck 3, lidar axis 3, lidar age, hand to neck, try, time"
+# The labels: neck 3, axis 3, radius, pixels, lidar neck 3, lidar axis 3, lidar age, hand to neck, try, time
 
 
 def profile(kind, r):

@@ -78,9 +78,12 @@ class LampWatch:
                 return np.concatenate([e, (x[:3] - start) / [0.05, 0.05, 0.05], np.diff(x[3 : 3 + count], 2) / 0.01])
 
             x = least_squares(wrong, x, jac_sparsity=sparse, max_nfev=12, x_scale="jac").x
-        self.hook, self.outline = x[:3], x[3 : 3 + count]
-        self.times, self.slopes = times, list(x[3 + count :].reshape(-1, 2))
-        return self._find_neck(np.bincount(np.clip(part, 0, count - 1), minlength=count))
+        self.outline = x[3 : 3 + count]
+        if not self._find_neck(np.bincount(np.clip(part, 0, count - 1), minlength=count)):
+            self.outline = None  # so it goes on collecting turns, and can try again with more of them
+            return False
+        self.hook, self.times, self.slopes = x[:3], times, list(x[3 + count :].reshape(-1, 2))
+        return True
 
     def _middle(self, p):
         """of the points near the place on the map, step by step closer"""

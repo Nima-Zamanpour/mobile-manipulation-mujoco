@@ -1,4 +1,4 @@
-"""The simulated job: robot, swinging lamp and bulb. The robot only gets what its sensors measure (see Lidar and Eyes)."""
+"""The simulated job: robot, swinging lamp and bulb. The robot only gets what its sensors measure (see Lidar and SocketCamera)."""
 
 import mujoco
 import numpy as np
@@ -8,6 +8,7 @@ from lamp_map import LampMap, look
 from lidar import OwnShape, scan
 from robot import STEP, Arm
 from scene import HANG, SOCKET, Wind, build
+from socket_camera import SocketCamera
 
 
 def kinds(m, prefix=""):
@@ -27,28 +28,6 @@ def kinds(m, prefix=""):
         wanted=wanted,
         bad=bad | bad.T,  # for each pair of geoms: they should not touch
     )
-
-
-class Eyes:
-    """Stands in for the right gripper camera until the vision is built. It only sees the socket, once the left arm holds the
-    lamp: pictures arrive 60 ms late, with noise and an error that stays the same during a job."""
-
-    def __init__(self, world, random):
-        self.world, self.random, self.old = world, random, []
-        self.socket_error = random.uniform(-1, 1, 3) * 0.002
-        self.tilt_error = random.normal(0, np.radians(0.7), 3) * [1, 1, 0]
-
-    def look(self):
-        d = self.world.d
-        self.old.append((d.time, *self.world.true_socket()))
-        while len(self.old) > 1 and self.old[1][0] <= d.time - 0.06:
-            self.old.pop(0)
-
-    def socket(self):
-        """opening of the socket and the direction into it, average of a few pictures"""
-        _, place, axis = self.old[0]
-        axis = axis + self.tilt_error
-        return place + self.socket_error + self.random.normal(0, 0.0005, 3), axis / np.linalg.norm(axis)
 
 
 class Lidar:
@@ -134,17 +113,11 @@ class World:
         self.known = from_afar(
             self.m, self.names, hang, self.robot_at, Wind(self.m, self.wind.mean, wind[1], seed + 1), r
         )
-        self.eyes, self.lidar = Eyes(self, r), Lidar(self, r)
-        self.eyes.look()
+        self.camera, self.lidar = SocketCamera(self, r.spawn(1)[0]), Lidar(self, r)
         self.on_step, self.bumps, self.hardest = None, {}, 0.0
         for name, x in kinds(self.m).items():
             setattr(self, name, x)
         self.true = kinds(self.m)
-
-    def true_socket(self):
-        """opening of the socket and the direction into it, as seen from the origin of the skills"""
-        socket = self.true_d.body(self.prefix + "socket")
-        return socket.xpos.copy(), socket.xmat.reshape(3, 3)[:, 2].copy()
 
     def to_robot(self, points):
         """from the real scene to the origin of the skills"""
@@ -171,7 +144,7 @@ class World:
         for _ in range(round(STEP / m.opt.timestep)):
             mujoco.mj_step(m, d)
         self._watch()
-        self.eyes.look(), self.lidar.look()
+        self.lidar.look()
         if self.on_step:
             self.on_step()
 
